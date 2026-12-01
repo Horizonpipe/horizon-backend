@@ -47,6 +47,40 @@ function normalizeEmployeeRole(value) {
   return '';
 }
 
+/**
+ * One key per rail tab in the desktop Admin module grid. A ticked box means the
+ * tab loads for that account. Carried through untouched so the grid is the only
+ * place that decides, and absent means "whatever the client did before".
+ */
+const TAB_ROLE_KEYS = Object.freeze([
+  'tabPipeShare',
+  'tabPipeSync',
+  'tabPlanView',
+  'tabFootage',
+  'tabFileManagement',
+  'tabDailyReports',
+  'tabSchedule',
+  'tabContacts',
+  'tabClientList',
+  'tabAnalyticsHub',
+  'tabProduction',
+  'tabAdmin'
+]);
+
+/** Copy the tab answers that were actually sent. Keys nobody set stay absent. */
+function applyTabRoleFlags(roles, raw, opts = {}) {
+  const next = { ...roles };
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  for (const key of TAB_ROLE_KEYS) {
+    if (opts.forceOn) {
+      next[key] = true;
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(source, key)) next[key] = source[key] === true;
+  }
+  return next;
+}
+
 function normalizeLegacyRoles(value) {
   const out = {
     camera: false,
@@ -229,12 +263,12 @@ function legacyRolesForAccountModel(model, legacyRolesInput = null) {
   if (model.accountType === ACCOUNT_TYPES.CUSTOMER) {
     const customer = { ...out };
     for (const key of CUSTOMER_MODULE_ROLE_KEYS) customer[key] = legacy[key] === true;
-    return applyReportsViewFlag(customer, raw);
+    return applyTabRoleFlags(applyReportsViewFlag(customer, raw), raw);
   }
   const role = normalizeEmployeeRole(model.employeeRole);
   if (role === EMPLOYEE_ROLES.SUPERADMIN || role === EMPLOYEE_ROLES.ADMIN) {
     for (const key of Object.keys(out)) out[key] = true;
-    return applyReportsViewFlag(out, raw, { forceOn: true });
+    return applyTabRoleFlags(applyReportsViewFlag(out, raw, { forceOn: true }), raw, { forceOn: true });
   }
   if (role === EMPLOYEE_ROLES.CAMERA_OPERATOR) {
     out.camera = true;
@@ -245,16 +279,16 @@ function legacyRolesForAccountModel(model, legacyRolesInput = null) {
     out.portalDownload = true;
     out.portalEdit = true;
     out.portalDelete = true;
-    return applyReportsViewFlag({ ...out, ...legacy }, raw);
+    return applyTabRoleFlags(applyReportsViewFlag({ ...out, ...legacy }, raw), raw);
   }
   if (role === EMPLOYEE_ROLES.VAC_OPERATOR || role === EMPLOYEE_ROLES.SIMPLE_VAC) {
     out.vac = true;
     out.psrViewer = true;
     out.psrDataEntry = true;
     if (role === EMPLOYEE_ROLES.SIMPLE_VAC) out.simpleVac = true;
-    return applyReportsViewFlag({ ...out, ...legacy }, raw);
+    return applyTabRoleFlags(applyReportsViewFlag({ ...out, ...legacy }, raw), raw);
   }
-  return applyReportsViewFlag({ ...out, ...legacy }, raw);
+  return applyTabRoleFlags(applyReportsViewFlag({ ...out, ...legacy }, raw), raw);
 }
 
 /** Global Horizon super-admin (platform operator — not a SaaS workspace purchaser). */
@@ -347,6 +381,7 @@ module.exports = {
   ACCOUNT_TYPES,
   EMPLOYEE_ROLES,
   HOSTING_TIERS,
+  TAB_ROLE_KEYS,
   normalizeAccountType,
   normalizeEmployeeRole,
   deriveAccountModel,
