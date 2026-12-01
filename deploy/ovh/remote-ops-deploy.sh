@@ -2,6 +2,9 @@
 # One-shot: pull latest main, enable OVH ops, reload PM2.
 set -euo pipefail
 
+# shellcheck source=deploy/ovh/pm2-helpers.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pm2-helpers.sh"
+
 REPO_ROOT="/opt/horizon"
 BACKEND="$REPO_ROOT/horizon-backend"
 FRONTEND="$REPO_ROOT/horizon-frontend"
@@ -43,10 +46,10 @@ else
   echo "[deploy] WARNING: .env missing"
 fi
 
-echo "[deploy] pm2 reload"
-cd "$BACKEND"
-pm2 reload deploy/ovh/ecosystem.config.cjs --update-env 2>/dev/null || pm2 reload horizon-backend --update-env
-pm2 save
+echo "[deploy] pm2 restart"
+# Restart, not reload: this pulls new code, which can move routes.
+pm2_ecosystem restart
+pm2_deploy save
 
 echo "[deploy] done $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "WEBHOOK_URL=http://40.160.72.39/ops/webhook/github"

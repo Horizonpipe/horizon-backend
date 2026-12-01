@@ -13,7 +13,11 @@
 
 set -euo pipefail
 
+# shellcheck source=deploy/ovh/pm2-helpers.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pm2-helpers.sh"
+
 BACKEND_DIR="${BACKEND_DIR:-/opt/horizon/horizon-backend}"
+HP_BACKEND_DIR="$BACKEND_DIR"
 TARGET_ENV="$BACKEND_DIR/.env"
 IMPORT_FILE="${1:-$BACKEND_DIR/.env.render-import}"
 
@@ -88,10 +92,12 @@ fi
 
 sed -i 's/\r$//' "$TARGET_ENV" 2>/dev/null || true
 chmod 600 "$TARGET_ENV"
+# This file was just rewritten; it has to stay readable by the account PM2 runs as.
+chown "${PM2_USER}:${PM2_USER}" "$TARGET_ENV"
 
 echo "[import] merged $IMPORTED keys from $IMPORT_FILE"
 echo "[import] restarting horizon-backend…"
-pm2 restart horizon-backend --update-env
+pm2_deploy restart horizon-backend --update-env
 sleep 3
-pm2 logs horizon-backend --lines 15 --nostream 2>&1 | grep -iE 'wasabi|stripe|saas' || true
+pm2_deploy logs horizon-backend --lines 15 --nostream 2>&1 | grep -iE 'wasabi|stripe|saas' || true
 echo "[import] done — verify: curl -s $BASE_URL/health"

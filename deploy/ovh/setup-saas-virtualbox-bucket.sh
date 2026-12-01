@@ -3,6 +3,9 @@
 # Usage: sudo bash deploy/ovh/setup-saas-virtualbox-bucket.sh
 set -euo pipefail
 
+# shellcheck source=deploy/ovh/pm2-helpers.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pm2-helpers.sh"
+
 ENV=/opt/horizon/horizon-backend/.env
 BUCKET="${SAAS_WASABI_BUCKET:-saaspipeshare}"
 REGION="${SAAS_WASABI_REGION:-us-east-2}"
@@ -34,13 +37,15 @@ merge_env SAAS_REQUIRE_WASABI_PROVISION "1"
 merge_env HP_DEPLOYMENT_MODE "saas"
 merge_env SAAS_TENANT_CORS_ENABLED "1"
 
-chown horizon:horizon "$ENV" 2>/dev/null || chown ubuntu:ubuntu "$ENV" 2>/dev/null || true
+# .env must end up readable by the account PM2 runs as. This used to try a `horizon` user
+# that does not exist and swallow both failures, leaving the file owned by root.
+chown "${PM2_USER}:${PM2_USER}" "$ENV"
 chmod 600 "$ENV"
 
 echo "Updated $ENV for SaaS virtualbox bucket $BUCKET ($REGION)"
 
-cd /opt/horizon/horizon-backend
-pm2 reload deploy/ovh/ecosystem.config.cjs --update-env 2>/dev/null || pm2 reload horizon-backend --update-env
+# restart --update-env so the rewritten SAAS_WASABI_* values reach the workers.
+pm2_ecosystem restart
 
 echo "Run tenant migration:"
 echo "  node scripts/migrate-saas-virtualbox-tenant.cjs hstboot+1@gmail.com"

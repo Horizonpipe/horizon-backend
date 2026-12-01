@@ -8,15 +8,12 @@ FRONTEND="${HP_FRONTEND_DIR:-$REPO_ROOT/horizon-frontend}"
 BACKEND_KEY="${HP_BACKEND_DEPLOY_KEY:-$REPO_ROOT/.ssh/github_ovh_deploy}"
 FRONTEND_KEY="${HP_FRONTEND_DEPLOY_KEY:-$REPO_ROOT/.ssh/github_ovh_frontend}"
 BRANCH="${HP_OVH_DEPLOY_BRANCH:-main}"
-PM2_USER="${HP_PM2_USER:-ubuntu}"
 
-run_as_deploy_user() {
-  if [[ "$(id -un)" == "$PM2_USER" ]]; then
-    "$@"
-  else
-    sudo -u "$PM2_USER" "$@"
-  fi
-}
+# PM2_USER and run_as_deploy_user used to be defined here. They live in the shared helper
+# now so every deploy script gets the same rule from one place.
+# shellcheck source=deploy/ovh/pm2-helpers.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pm2-helpers.sh"
+HP_BACKEND_DIR="$BACKEND"
 
 git_fetch_reset() {
   local label="$1"

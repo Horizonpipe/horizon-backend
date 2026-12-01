@@ -12,6 +12,9 @@
 #   ssh horizon-ovh "SMTP_PASS='your-mailbox-password' bash /opt/horizon/horizon-backend/deploy/ovh/setup-pipeshare-signup-smtp.sh"
 set -euo pipefail
 
+# shellcheck source=deploy/ovh/pm2-helpers.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pm2-helpers.sh"
+
 ENV="${HP_BACKEND_ENV:-/opt/horizon/horizon-backend/.env}"
 SMTP_USER="${SMTP_USER:-Mstrickland@pipeshare.net}"
 SMTP_FROM_ADDR="${SMTP_FROM_ADDR:-EmailVerification@pipeshare.net}"
@@ -54,14 +57,13 @@ mv /tmp/horizon.env.smtp2 /tmp/horizon.env.smtp
 mv "${ENV}.new" "$ENV"
 chmod 600 "$ENV"
 
-if id ubuntu &>/dev/null; then
-  chown ubuntu:ubuntu "$ENV" 2>/dev/null || true
-fi
+# .env was just rewritten with the SMTP block. If this chown fails the file stays owned
+# by root at mode 600 and the app restarts with no config at all, so do not swallow it.
+chown "${PM2_USER}:${PM2_USER}" "$ENV"
 
-if command -v pm2 >/dev/null 2>&1; then
-  pm2 reload horizon-backend --update-env
-  echo "==> PM2 reloaded horizon-backend"
-fi
+# restart --update-env so the new SMTP_* values actually reach the workers.
+pm2_deploy restart horizon-backend --update-env
+echo "==> PM2 restarted horizon-backend"
 
 echo "OK: auth ${SMTP_USER} → From ${SMTP_FROM_ADDR} via ${SMTP_HOST}:${SMTP_PORT}"
 echo "    Test sign-up at https://pipeshare.net/ → Create account"

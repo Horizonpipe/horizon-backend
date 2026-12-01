@@ -6,6 +6,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deploy/ovh/pm2-helpers.sh
+source "${SCRIPT_DIR}/pm2-helpers.sh"
+
 BACKEND_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 FRONTEND_ROOT="${FRONTEND_STATIC_DIR:-/opt/horizon/horizon-frontend}"
 
@@ -19,11 +22,12 @@ for f in .env.base .env.saas; do
 done
 
 echo "==> PM2 dual apps"
-pm2 delete horizon-backend 2>/dev/null || true
-pm2 delete horizon-backend-base 2>/dev/null || true
-pm2 delete horizon-backend-saas 2>/dev/null || true
-pm2 start "$SCRIPT_DIR/ecosystem.dual.config.cjs"
-pm2 save
+# Deleting an app that was never started is a normal no-op here, so those stay tolerant.
+pm2_deploy delete horizon-backend 2>/dev/null || true
+pm2_deploy delete horizon-backend-base 2>/dev/null || true
+pm2_deploy delete horizon-backend-saas 2>/dev/null || true
+pm2_deploy start "$SCRIPT_DIR/ecosystem.dual.config.cjs"
+pm2_deploy save
 
 echo "==> Patch nginx upstreams (pipeshare.live -> 3000, pipeshare.net + tenants -> 3001)"
 NGINX_SSL="$SCRIPT_DIR/nginx-horizon-pipeshare-ssl.conf"
