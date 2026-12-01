@@ -1,10 +1,32 @@
 'use strict';
 
-const { normalizeRelPath, mapCompanyGrantToPortalGrant } = require('./company-permissions.service');
+const {
+  normalizeRelPath,
+  mapCompanyGrantToPortalGrant,
+  accessModeToCompanyFlags
+} = require('./company-permissions.service');
 
 function cleanString(v) {
   return String(v ?? '').trim();
 }
+
+/** The three levels the right-click Add user window and the Admin badges offer. */
+const FOLDER_ACCESS_MODES = ['view', 'view_download', 'full'];
+
+/**
+ * One of the three offered levels, or '' when nothing was chosen.
+ * Anything unrecognized is rejected rather than widened to full access.
+ */
+function normalizeFolderAccessMode(raw) {
+  const mode = cleanString(raw).toLowerCase();
+  return FOLDER_ACCESS_MODES.includes(mode) ? mode : '';
+}
+
+/**
+ * Rows the Admin panel's Jobsite Data Access save owns. Right-click shares are
+ * `'share'` and are never deleted when a clearance is re-saved.
+ */
+const CLEARANCE_SOURCE = 'clearance';
 
 function serializeUserFolderGrantRow(row) {
   return {
@@ -24,7 +46,9 @@ function serializeUserFolderGrantRow(row) {
     canEdit: row.can_edit === true,
     canDelete: row.can_delete === true,
     canUpload: row.can_upload === true,
-    canDownload: row.can_download === true
+    canDownload: row.can_download === true,
+    /** The level the share windows show, folded back out of the five flags. */
+    accessMode: mapCompanyGrantToPortalGrant(row).access_mode
   };
 }
 
@@ -99,31 +123,49 @@ async function listFolderGrantsForUser(pool, userId, clientId, jobId) {
   return r.rows.map(serializeUserFolderGrantRow);
 }
 
-async function addFolderGrantForUser(pool, userId, clientId, jobId, pathPrefix) {
+/**
+ * Share one path with one person at the level the Add user window offered.
+ * @param {{ accessMode?: string, recursive?: boolean }} [options]
+ */
+async function addFolderGrantForUser(pool, userId, clientId, jobId, pathPrefix, options = {}) {
   const path = normalizeRelPath(pathPrefix);
   if (!path) {
     const err = new Error('Pick a folder to share.');
     err.status = 400;
     throw err;
   }
+  const mode = normalizeFolderAccessMode(options.accessMode) || 'full';
+  const flags = accessModeToCompanyFlags(mode);
+  const recursive = options.recursive !== false;
   const r = await pool.query(
     `INSERT INTO user_folder_grants
       (user_id, app, client_id, job_id, path_prefix, psr_scope_level, psr_city, recursive,
        enabled, can_view, can_edit, can_delete, can_upload, can_download)
-     VALUES ($1, 'pipeshare', $2, $3, $4, '', '', true, true, true, true, true, true, true)
+     VALUES ($1, 'pipeshare', $2, $3, $4, '', '', $5, true, $6, $7, $8, $9, $10)
      ON CONFLICT (user_id, app, client_id, job_id, path_prefix, psr_scope_level, psr_city)
      DO UPDATE SET
-       recursive = true,
+       recursive = EXCLUDED.recursive,
        enabled = true,
-       can_view = true,
-       can_edit = true,
-       can_delete = true,
-       can_upload = true,
-       can_download = true,
+       can_view = EXCLUDED.can_view,
+       can_edit = EXCLUDED.can_edit,
+       can_delete = EXCLUDED.can_delete,
+       can_upload = EXCLUDED.can_upload,
+       can_download = EXCLUDED.can_download,
        updated_at = NOW()
      RETURNING id, user_id, app, client_id, job_id, path_prefix, psr_scope_level, psr_city,
                recursive, enabled, can_view, can_edit, can_delete, can_upload, can_download`,
-    [String(userId), String(clientId), String(jobId), path]
+    [
+      String(userId),
+      String(clientId),
+      String(jobId),
+      path,
+      recursive,
+      flags.canView,
+      flags.canEdit,
+      flags.canDelete,
+      flags.canUpload,
+      flags.canDownload
+    ]
   );
   const row = r.rows[0];
   const userRes = await pool.query(
@@ -145,6 +187,119 @@ async function removeFolderGrantForUser(pool, userId, grantId) {
     [String(grantId), String(userId)]
   );
   return r.rowCount > 0;
+}
+
+/**
+ * Every PipeShare folder share on one job, with the person attached.
+ * Check access classifies these into "on this exact path" and "from a folder above it".
+ */
+async function listFolderGrantsForJob(pool, clientId, jobId) {
+  const r = await pool.query(
+    `SELECT g.id, g.user_id, g.path_prefix, g.recursive, g.enabled,
+            g.can_view, g.can_edit, g.can_delete, g.can_upload, g.can_download,
+            u.username, u.display_name, u.email, u.is_admin, u.account_type, u.employee_role, u.self_signup
+     FROM user_folder_grants g
+     LEFT JOIN users u ON CAST(u.id AS text) = g.user_id
+     WHERE g.app = 'pipeshare' AND g.client_id = $1 AND g.job_id = $2 AND g.psr_scope_level = ''
+     ORDER BY length(g.path_prefix) DESC, lower(coalesce(u.display_name, u.username, g.user_id))`,
+    [String(clientId), String(jobId)]
+  );
+  return r.rows;
+}
+
+/** PipeSync groups several client spellings under one name, so every spelling has to be asked for. */
+function clientKeyList(clients) {
+  const list = Array.isArray(clients) ? clients : [clients];
+  return [...new Set(list.map((name) => String(name || '').trim().toLowerCase()).filter(Boolean))];
+}
+
+/**
+ * PipeSync is scoped by the client / city / jobsite triple in `user_psr_scopes` —
+ * the same rows `buildPsrScopeWhere` filters planner records with.
+ * Leave `city` or `jobsite` blank to list everyone under the wider level.
+ */
+async function listPsrScopeHolders(pool, { clients, city, jobsite }) {
+  const keys = clientKeyList(clients);
+  if (!keys.length) return [];
+  const params = [keys];
+  let where = 'LOWER(BTRIM(s.client)) = ANY($1::text[])';
+  if (city) {
+    params.push(String(city));
+    where += ` AND LOWER(BTRIM(s.city)) = LOWER(BTRIM($${params.length}))`;
+  }
+  if (jobsite) {
+    params.push(String(jobsite));
+    where += ` AND LOWER(BTRIM(s.jobsite)) = LOWER(BTRIM($${params.length}))`;
+  }
+  const r = await pool.query(
+    `SELECT s.user_id, s.client, s.city, s.jobsite, s.psr_record_id,
+            u.username, u.display_name, u.email, u.is_admin, u.account_type, u.employee_role, u.self_signup
+     FROM user_psr_scopes s
+     LEFT JOIN users u ON CAST(u.id AS text) = s.user_id
+     WHERE ${where}
+     ORDER BY lower(coalesce(u.display_name, u.username, s.user_id)), s.city, s.jobsite`,
+    params
+  );
+  return r.rows;
+}
+
+/** The PipeSync shares an admin saved for one client — the "why" behind a psr scope row. */
+async function listPipesyncGrantsForClient(pool, clients) {
+  const keys = clientKeyList(clients);
+  if (!keys.length) return [];
+  const r = await pool.query(
+    `SELECT user_id, job_id, psr_scope_level, psr_city
+     FROM user_folder_grants
+     WHERE app = 'pipesync' AND LOWER(BTRIM(client_id)) = ANY($1::text[])
+       AND enabled = true AND can_view = true`,
+    [keys]
+  );
+  return r.rows;
+}
+
+/**
+ * Drop one PipeSync jobsite from a person. Mirrors {@link syncPsrScopeForUserGrant}:
+ * the scope row is what the planner filters on, the grant row is the admin's record of it.
+ */
+async function removePsrScopeForUser(pool, userId, { client, city, jobsite }) {
+  const scopeRes = await pool.query(
+    `DELETE FROM user_psr_scopes
+     WHERE user_id = $1
+       AND LOWER(BTRIM(client)) = LOWER(BTRIM($2))
+       AND LOWER(BTRIM(city)) = LOWER(BTRIM($3))
+       AND LOWER(BTRIM(jobsite)) = LOWER(BTRIM($4))
+     RETURNING id`,
+    [String(userId), String(client || ''), String(city || ''), String(jobsite || '')]
+  );
+  const grantRes = await pool.query(
+    `DELETE FROM user_folder_grants
+     WHERE user_id = $1 AND app = 'pipesync'
+       AND LOWER(BTRIM(client_id)) = LOWER(BTRIM($2))
+       AND LOWER(BTRIM(psr_city)) = LOWER(BTRIM($3))
+       AND LOWER(BTRIM(job_id)) = LOWER(BTRIM($4))
+     RETURNING id`,
+    [String(userId), String(client || ''), String(city || ''), String(jobsite || '')]
+  );
+  return { scopesRemoved: scopeRes.rowCount, grantsRemoved: grantRes.rowCount };
+}
+
+/**
+ * Accounts that reach every client and job because of what they are, not what was shared.
+ * The caller narrows these with `canManagePortalExtras` — the same test `userIsPortalAdmin` uses.
+ */
+async function listRoleBasedViewers(pool) {
+  const r = await pool.query(
+    `SELECT CAST(u.id AS text) AS user_id, u.username, u.display_name, u.email,
+            u.is_admin, u.account_type, u.employee_role, u.self_signup, u.portal_files_client_id,
+            (t.owner_user_id IS NOT NULL) AS saas_tenant_owner
+     FROM users u
+     LEFT JOIN saas_tenant_instances t ON t.owner_user_id = CAST(u.id AS text)
+     WHERE u.is_admin = true
+        OR LOWER(COALESCE(u.employee_role, '')) IN ('admin', 'superadmin')
+        OR t.owner_user_id IS NOT NULL
+     ORDER BY lower(coalesce(u.display_name, u.username))`
+  );
+  return r.rows;
 }
 
 async function jobHasDirectUserFolderGrants(pool, clientId, jobId) {
@@ -242,13 +397,280 @@ async function syncPsrScopeForUserGrant(pool, scope, grantRow) {
   );
 }
 
+/**
+ * Tables this module owns. `user_folder_grants` itself is created with the rest of the
+ * schema on boot; the `source` column here marks which rows a clearance save may replace.
+ */
+async function initUserGrantsSchema(pool) {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS user_access_clearance (
+      user_id TEXT PRIMARY KEY,
+      clearance JSONB NOT NULL DEFAULT '{}'::jsonb,
+      updated_by_user_id TEXT,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await pool.query(
+    `ALTER TABLE user_folder_grants ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'share'`
+  );
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_user_folder_grants_source ON user_folder_grants (user_id, app, source)`
+  );
+}
+
+function blankClearance() {
+  return {
+    jobs: 'none',
+    files: 'none',
+    folders: 'none',
+    jobIds: [],
+    clientGrants: [],
+    cityGrants: [],
+    jobGrants: [],
+    fileRefs: [],
+    folderRefs: []
+  };
+}
+
+function asArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+/**
+ * How a Files or Folders block is set: the whole list at one level, or picked items.
+ * Anything else — including the `none` a never-saved account starts on — reads as `select`,
+ * which is how the Admin panel itself draws it.
+ */
+function pickMode(raw) {
+  const v = cleanString(raw).toLowerCase();
+  return v === 'view' || v === 'full' || v === 'select' ? v : 'select';
+}
+
+/**
+ * Keep only the keys the Admin panel renders, so a stored clearance cannot smuggle
+ * in fields the UI would then echo back.
+ */
+function normalizeClearance(raw) {
+  const input = raw && typeof raw === 'object' ? raw : {};
+  const clearance = blankClearance();
+  clearance.jobs = pickMode(input.jobs);
+  clearance.files = pickMode(input.files);
+  clearance.folders = pickMode(input.folders);
+  clearance.clientGrants = asArray(input.clientGrants)
+    .map((row) => ({ clientId: cleanString(row?.clientId), mode: normalizeFolderAccessMode(row?.mode) }))
+    .filter((row) => row.clientId && row.mode);
+  clearance.cityGrants = asArray(input.cityGrants)
+    .map((row) => ({
+      clientId: cleanString(row?.clientId),
+      city: cleanString(row?.city),
+      mode: normalizeFolderAccessMode(row?.mode)
+    }))
+    .filter((row) => row.clientId && row.mode);
+  clearance.jobGrants = asArray(input.jobGrants)
+    .map((row) => ({
+      jobId: cleanString(row?.jobId),
+      clientId: cleanString(row?.clientId),
+      city: cleanString(row?.city),
+      mode: normalizeFolderAccessMode(row?.mode)
+    }))
+    .filter((row) => row.jobId && row.mode);
+  clearance.jobIds = [...new Set(clearance.jobGrants.map((row) => row.jobId))];
+  const ref = (row) => ({
+    jobId: cleanString(row?.jobId),
+    clientId: cleanString(row?.clientId),
+    path: normalizeRelPath(row?.path),
+    name: cleanString(row?.name) || normalizeRelPath(row?.path).split('/').pop() || '',
+    fileId: cleanString(row?.fileId),
+    // Picked before this field existed: view only, never more than was chosen.
+    mode: normalizeFolderAccessMode(row?.mode) || 'view'
+  });
+  clearance.folderRefs = asArray(input.folderRefs)
+    .map(ref)
+    .filter((row) => row.jobId && row.path);
+  clearance.fileRefs = asArray(input.fileRefs)
+    .map(ref)
+    .filter((row) => row.jobId && row.path);
+  return clearance;
+}
+
+/**
+ * The Admin panel's saved job / file / folder access. Rebuilt from the grants a person
+ * already holds when nothing has been saved for them yet, so the panel is never blank
+ * for someone who was given folders before this screen existed.
+ */
+async function loadAccessClearanceForUser(pool, userId) {
+  const stored = await pool.query(
+    `SELECT clearance, updated_at FROM user_access_clearance WHERE user_id = $1 LIMIT 1`,
+    [String(userId)]
+  );
+  if (stored.rowCount) {
+    return {
+      clearance: normalizeClearance(stored.rows[0].clearance),
+      savedAt: stored.rows[0].updated_at,
+      derived: false
+    };
+  }
+  const grants = await pool.query(
+    `SELECT client_id, job_id, path_prefix, recursive, enabled,
+            can_view, can_edit, can_delete, can_upload, can_download
+     FROM user_folder_grants
+     WHERE user_id = $1 AND app = 'pipeshare' AND psr_scope_level = ''
+     ORDER BY path_prefix ASC`,
+    [String(userId)]
+  );
+  const clearance = blankClearance();
+  for (const row of grants.rows) {
+    const mode = mapCompanyGrantToPortalGrant(row).access_mode;
+    if (mode === 'off') continue;
+    const path = normalizeRelPath(row.path_prefix);
+    const jobId = cleanString(row.job_id);
+    const clientId = cleanString(row.client_id);
+    // A whole-job row says "the whole job", which no Jobsite Data Access badge can stand for:
+    // the badges name job-schedule clients and jobs, not PipeShare ones. Left alone, and left
+    // in force — only rows this screen wrote are ever replaced.
+    if (!path) continue;
+    const entry = { jobId, clientId, path, name: path.split('/').pop() || path, fileId: '', mode };
+    if (row.recursive === false) clearance.fileRefs.push(entry);
+    else clearance.folderRefs.push(entry);
+  }
+  if (clearance.folderRefs.length) clearance.folders = 'select';
+  if (clearance.fileRefs.length) clearance.files = 'select';
+  return { clearance, savedAt: null, derived: true };
+}
+
+/**
+ * The picked files and folders as real path grants.
+ *
+ * Only the Files and Folders blocks are turned into grants. The Jobsite Data Access badges
+ * name job-schedule clients and jobs, whose ids are not the PipeShare `client_id` / `job_id`
+ * a path grant is keyed by, so writing them here would make rows the ACL could never match.
+ * Those badges are kept on the clearance only.
+ *
+ * `full` or `view` on a block means the whole workspace, which is already what someone with
+ * no path grants gets, so it writes nothing: a block set back to full un-narrows them.
+ *
+ * @returns {Array<{ clientId: string, jobId: string, pathPrefix: string, recursive: boolean, mode: string }>}
+ */
+function clearanceToGrantRows(rawClearance) {
+  // Read the same shape that gets stored, so what is saved and what is enforced agree.
+  const clearance = normalizeClearance(rawClearance);
+  const rows = [];
+  const addRefs = (refs, recursive) => {
+    for (const refRow of asArray(refs)) {
+      const jobId = cleanString(refRow?.jobId);
+      const clientId = cleanString(refRow?.clientId);
+      const path = normalizeRelPath(refRow?.path);
+      if (!jobId || !clientId || !path) continue;
+      rows.push({
+        clientId,
+        jobId,
+        pathPrefix: path,
+        recursive,
+        mode: normalizeFolderAccessMode(refRow?.mode) || 'view'
+      });
+    }
+  };
+  if (clearance?.folders === 'select') addRefs(clearance?.folderRefs, true);
+  if (clearance?.files === 'select') addRefs(clearance?.fileRefs, false);
+  return rows;
+}
+
+/**
+ * Save the Admin panel's access for one person: the exact screen state as JSON, plus the
+ * path grants the ACL reads on every request.
+ *
+ * Only rows this screen created (`source = 'clearance'`) are replaced. A row that came from
+ * a right-click share keeps that source, so re-saving here can never silently un-share it.
+ *
+ * @param {Array|null} grantRows result of {@link clearanceToGrantRows}, or null to leave grants alone
+ */
+async function saveAccessClearanceForUser(pool, userId, rawClearance, grantRows, savedByUserId) {
+  const clearance = normalizeClearance(rawClearance);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      `INSERT INTO user_access_clearance (user_id, clearance, updated_by_user_id, updated_at)
+       VALUES ($1, $2::jsonb, $3, NOW())
+       ON CONFLICT (user_id)
+       DO UPDATE SET clearance = EXCLUDED.clearance,
+                     updated_by_user_id = EXCLUDED.updated_by_user_id,
+                     updated_at = NOW()`,
+      [String(userId), JSON.stringify(clearance), cleanString(savedByUserId) || null]
+    );
+    let materialized = null;
+    if (Array.isArray(grantRows)) {
+      await client.query(
+        `DELETE FROM user_folder_grants
+         WHERE user_id = $1 AND app = 'pipeshare' AND psr_scope_level = '' AND source = $2`,
+        [String(userId), CLEARANCE_SOURCE]
+      );
+      materialized = 0;
+      for (const row of grantRows) {
+        const flags = accessModeToCompanyFlags(row.mode);
+        await client.query(
+          `INSERT INTO user_folder_grants
+            (user_id, app, client_id, job_id, path_prefix, psr_scope_level, psr_city, recursive,
+             enabled, can_view, can_edit, can_delete, can_upload, can_download, source)
+           VALUES ($1, 'pipeshare', $2, $3, $4, '', '', $5, true, $6, $7, $8, $9, $10, $11)
+           ON CONFLICT (user_id, app, client_id, job_id, path_prefix, psr_scope_level, psr_city)
+           DO UPDATE SET
+             recursive = EXCLUDED.recursive,
+             enabled = true,
+             can_view = EXCLUDED.can_view,
+             can_edit = EXCLUDED.can_edit,
+             can_delete = EXCLUDED.can_delete,
+             can_upload = EXCLUDED.can_upload,
+             can_download = EXCLUDED.can_download,
+             source = user_folder_grants.source,
+             updated_at = NOW()`,
+          [
+            String(userId),
+            row.clientId,
+            row.jobId,
+            row.pathPrefix,
+            row.recursive !== false,
+            flags.canView,
+            flags.canEdit,
+            flags.canDelete,
+            flags.canUpload,
+            flags.canDownload,
+            CLEARANCE_SOURCE
+          ]
+        );
+        materialized += 1;
+      }
+    }
+    await client.query('COMMIT');
+    return { clearance, materialized };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 module.exports = {
+  FOLDER_ACCESS_MODES,
+  normalizeFolderAccessMode,
+  initUserGrantsSchema,
+  blankClearance,
+  normalizeClearance,
+  clearanceToGrantRows,
+  loadAccessClearanceForUser,
+  saveAccessClearanceForUser,
   serializeUserFolderGrantRow,
   loadUserFolderGrantsForScope,
   loadDirectUserFolderGrantsForUser,
   listFolderGrantsForUser,
+  listFolderGrantsForJob,
+  listPsrScopeHolders,
+  listPipesyncGrantsForClient,
+  listRoleBasedViewers,
   addFolderGrantForUser,
   removeFolderGrantForUser,
+  removePsrScopeForUser,
   jobHasDirectUserFolderGrants,
   saveUserFolderGrantsForScope,
   syncPsrScopeForUserGrant

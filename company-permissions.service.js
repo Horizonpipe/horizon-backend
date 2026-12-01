@@ -382,6 +382,7 @@ module.exports = {
   normalizeAppFeatures,
   normalizeRelPath,
   mapCompanyGrantToPortalGrant,
+  accessModeToCompanyFlags,
   loadUserCompanyMembership,
   loadCompanyFolderGrants,
   companyJobHasFolderGrants,
