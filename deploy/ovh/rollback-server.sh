@@ -47,18 +47,22 @@ rollback_repo() {
     return 1
   fi
 
-  cd "$dir"
-  git checkout "${GIT_BACKUP_BRANCH:-ovh-live}" 2>/dev/null || true
+  # This script has to run as root to read /etc/horizon/git-backup.env, but the repos are
+  # owned by the deploy user and every other tool here operates them as that user. Running
+  # git as root leaves root-owned files in .git (HEAD and index at least), which the next
+  # deploy then cannot write. So read the config as root, touch git as the deploy user.
+  local branch="${GIT_BACKUP_BRANCH:-ovh-live}"
+  run_as_deploy_user git -C "$dir" checkout "$branch" 2>/dev/null || true
 
   if [[ "$ref" == "list" ]]; then
-    echo "=== $label ($dir) — recent ovh-live commits ==="
-    git log --oneline -20
+    echo "=== $label ($dir) — recent $branch commits ==="
+    run_as_deploy_user git -C "$dir" log --oneline -20
     return 0
   fi
 
   echo "[$label] rolling back to $ref …"
-  git reset --hard "$ref"
-  echo "[$label] now at $(git rev-parse --short HEAD) $(git log -1 --format=%s)"
+  run_as_deploy_user git -C "$dir" reset --hard "$ref"
+  echo "[$label] now at $(run_as_deploy_user git -C "$dir" rev-parse --short HEAD) $(run_as_deploy_user git -C "$dir" log -1 --format=%s)"
 }
 
 TARGET="${1:-}"
