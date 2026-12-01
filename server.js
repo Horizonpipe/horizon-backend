@@ -41,6 +41,7 @@ const {
 const { registerOvhOpsWebhook, registerOvhOpsRoutes } = require('./ovh-ops.routes');
 const { registerCustomerSupportRoutes } = require('./customer-support.routes');
 const { registerJobScheduleRoutes } = require('./job-schedule.routes');
+const { registerProjectSyncRoutes } = require('./project-sync.routes');
 const { startMetricsCollector, isOvhOpsEnabled } = require('./ovh-ops.service');
 const { loadUserCompanyMembership, normalizeAppFeatures } = require('./company-permissions.service');
 const {
@@ -56,7 +57,8 @@ const {
   isAdminUser,
   looksLikeMike,
   resolveHostingTier,
-  HOSTING_TIERS
+  HOSTING_TIERS,
+  TAB_ROLE_KEYS
 } = require('./capabilities');
 const {
   resolveDeploymentProfile,
@@ -505,7 +507,13 @@ function sqlMirrorSkipBaseTable(raw) {
  */
 function buildWasabiSqlMirrorSkipTableSet() {
   const raw = process.env.WASABI_SQL_MIRROR_SKIP_TABLES;
-  const defaults = ['portal_object_sha256', 'portal_object_uploaded_by', 'portal_upload_sessions', 'portal_upload_session_parts'];
+  const defaults = [
+    'portal_object_sha256',
+    'portal_object_uploaded_by',
+    'portal_object_activity',
+    'portal_upload_sessions',
+    'portal_upload_session_parts'
+  ];
   if (raw === undefined) return new Set(defaults);
   const trimmed = String(raw).trim();
   if (!trimmed || trimmed.toLowerCase() === 'none') return new Set();
@@ -2575,7 +2583,14 @@ function normalizeRoles(value) {
       portalDelete: value.portalDelete === true || value.portal_delete === true,
       ...(Object.prototype.hasOwnProperty.call(value, 'reportsView')
         ? { reportsView: value.reportsView === true }
-        : {})
+        : {}),
+      // One key per desktop rail tab. Absent means the client keeps its own default.
+      ...Object.fromEntries(
+        TAB_ROLE_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(value, key)).map((key) => [
+          key,
+          value[key] === true
+        ])
+      )
     };
   }
   if (typeof value === 'string') {
@@ -11857,6 +11872,8 @@ registerCustomerSupportRoutes(app, {
   currentToken
 });
 registerJobScheduleRoutes(app, { pool, requireAuth });
+// PROJECT SYNC. Gated to Mike inside the router by `looksLikeMike`, not by role.
+registerProjectSyncRoutes(app, { requireAuth });
 if (isOvhOpsEnabled()) {
   startMetricsCollector();
   console.log('[ovh-ops] metrics collector started');

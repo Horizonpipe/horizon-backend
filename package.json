@@ -10,7 +10,9 @@
     "test:tenant-storage-context": "node scripts/tenant-storage-context.test.mjs",
     "test:saas-signup-context": "node scripts/saas-signup-context.test.mjs",
     "test:portal-hidden-tree-paths": "node scripts/portal-hidden-tree-paths.test.mjs",
-    "test:platform-release-peers": "node scripts/platform-release-peers.test.mjs"
+    "test:platform-release-peers": "node scripts/platform-release-peers.test.mjs",
+    "test:user-access-grants": "node scripts/user-access-grants.test.mjs",
+    "test:project-sync-paths": "node scripts/project-sync-paths.test.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.758.0",
