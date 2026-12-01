@@ -1,0 +1,43 @@
+---
+description: Check the PROJECT SYNC handoff index before touching the backend, and log every change back into it
+alwaysApply: true
+---
+
+# PROJECT SYNC handoffs — zero exceptions
+
+Full ruleset: `project-sync/HANDOFF DOCUMENTS/HARD-RULESET.md` (Wasabi, hidden folder).
+The CLI lives in the desktop tree: `D:\PIPESHAREWINDOWSAPP\pipeshare-desktop`.
+
+**Product:** `horizon-backend` · **Area:** `CORE WEBSITE` (frontend, backend and the OVH server share this area)
+
+## Before you write any code
+
+1. Read the last change for this product — **time and date** — and confirm nothing was missed:
+   ```
+   node scripts/project-sync-cli.mjs index --product horizon-backend
+   ```
+2. No entry returned means **not verified**, not "no changes". Say so before proceeding.
+3. If you cannot identify which product you are working on, **stop and ask**. Do not guess.
+
+## After you finish
+
+Log it in extreme detail — what changed, in which files, why, and how you verified:
+
+```
+node scripts/project-sync-cli.mjs handoff --product horizon-backend --area "CORE WEBSITE" \
+  --summary "<one line>" --detail "<the full entry>" --files "server.js,lib/x.js" --deploy "<what waits on a deploy>"
+```
+
+One handoff file per week per area; the CLI picks the right one.
+
+## Never delete the hidden folder
+
+Any bulk delete, wipe or cleanup must pass its keys through the guard first — it throws rather than
+removing anything under `project-sync/`:
+
+```js
+const { assertWipeSafeKeys } = require('./lib/project-sync-paths');
+assertWipeSafeKeys(keys);               // or deleteObjectsGuarded(s3, bucket, keys)
+```
+
+Do not re-implement the prefix list anywhere else.
