@@ -32,6 +32,20 @@ alwaysApply: true
 - SSH alias: `horizon-ovh` · PM2 app: `horizon-backend` (4 cluster workers)
 - Releases cPanel: `https://pipeshare.live/horizonpipe-cpanel/releases.html`
 
+## Both live checkouts sit on branch `ovh-live`, not `main`
+
+Expected, not a mistake. Left over from the auto-git-backup system (disabled 2026-12-01),
+whose `auto-git-backup.sh` ran `git checkout -b ovh-live`. Deploys work because
+`github-deploy.sh` does `fetch origin main` + `reset --hard origin/main`, so the tree
+follows `main` whatever branch is checked out, and `git log` on the server shows `main`'s
+history. **Do not "fix" the branch** — it touches both live checkouts for no gain.
+
+- Git in these repos must run as `ubuntu`. Running it as root leaves root-owned files in
+  `.git` (`HEAD`, `index`, `refs/tags/*`) that the next deploy cannot write. Still present
+  in `publish-platform-release.sh`, `rollback-main.sh`, `remote-ops-deploy.sh`.
+- `rollback-server.sh` needs `sudo` (its config is root-only) but runs git as `ubuntu`.
+- See `deploy/ovh/README.md` → "Step 7b" for the disabled backup cron.
+
 ## When agent deploys or debugs
 
 - Run commands yourself; do not only tell Mike to run them.

@@ -391,39 +391,62 @@ sudo bash deploy/ovh/backup-config.sh    # test config → Wasabi
 
 ---
 
-## Step 7b — Auto Git backup (rollback)
+## Step 7b — Auto Git backup — **DISABLED 2026-12-01**
 
-Every change on the OVH server is committed and pushed to GitHub branch **`ovh-live`** (separate from `main` — safe for dev).
+> **Do not re-enable without reading this.** `install-git-backup.sh` still works and will
+> happily reinstall the cron.
+
+The ten-minute cron in `/etc/cron.d/horizon-git-backup` is commented out on purpose.
+
+**It never worked.** The cron ran as `ubuntu`, but `/etc/horizon/git-backup.env` is `600
+root:root` inside a `700 root:root` directory, so `auto-git-backup.sh` exited at its config
+check on every single run between 2026-06-27 and 2026-12-01 — 45,216 failures, zero
+successful backups, and 6.3 MB of one repeated line in `/var/log/horizon/git-backup.log`
+(nothing rotates that file).
+
+**It was disabled rather than repaired** because repairing it starts pushing the server's
+*untracked* files to GitHub every ten minutes: ~67 in `horizon-backend` and ~41 in
+`horizon-frontend`, including the `_probe-*` / `_tmp-*` production diagnostics, which carry
+live queries and customer identifiers. `.env` is gitignored by `server-gitignore.snippet`,
+so credentials were never the exposure; everything else was. It would also fight
+`github-deploy.sh`, which resets the same two checkouts to `origin/main`.
+
+The original cron line, a copy of the file, and a summary of the log are in
+`/opt/horizon/retired-scripts.20261201T055322Z/`.
+
+### The `ovh-live` branch — why the server looks odd
+
+**Both live checkouts sit on branch `ovh-live`, not `main`.** That is a leftover of this
+backup system: `auto-git-backup.sh` does `git checkout -b ovh-live` the first time it runs.
+
+Deploys work anyway because `github-deploy.sh` does `git fetch origin main` followed by
+`git reset --hard origin/main`, which moves the working tree to `main`'s content regardless
+of which branch is checked out. So `ovh-live` is effectively an alias that always points at
+whatever `origin/main` last deployed, and `git log` on the server shows `main`'s history.
+
+Expect this when inspecting the server:
 
 ```bash
-sudo bash deploy/ovh/install-git-backup.sh
-# Add printed deploy key to both GitHub repos (Deploy keys → Allow write)
-sudo -u ubuntu bash deploy/ovh/auto-git-backup.sh   # test push
+git -C /opt/horizon/horizon-backend branch --show-current   # ovh-live, not main
+git -C /opt/horizon/horizon-backend log --oneline -3        # main's commits
 ```
 
-| | |
-|--|--|
-| Schedule | Every 10 minutes (cron) |
-| Branch | `ovh-live` on `horizon-backend` + `horizon-frontend` |
-| Excluded | `.env`, `node_modules`, dumps (see `server-gitignore.snippet`) |
-| Log | `/var/log/horizon/git-backup.log` |
+Leave it alone unless you are deliberately changing the deploy model — switching the branch
+touches both live checkouts and is riskier than it looks.
 
-**Rollback on server:**
+### Rolling back on the server
+
+`rollback-server.sh` reads `/etc/horizon/git-backup.env`, which is root-only, so it **must**
+be run with `sudo`. Run as `ubuntu` it reports the config as missing.
 
 ```bash
-bash deploy/ovh/rollback-server.sh backend list
-bash deploy/ovh/rollback-server.sh backend HEAD~1    # undo last auto-backup
-bash deploy/ovh/rollback-server.sh both abc1234      # specific commit
+sudo bash deploy/ovh/rollback-server.sh backend list      # read-only, no restart
+sudo bash deploy/ovh/rollback-server.sh backend HEAD~1
+sudo bash deploy/ovh/rollback-server.sh both abc1234
 ```
 
-**Rollback from your PC** (clone/pull `ovh-live`):
-
-```bash
-git fetch origin ovh-live
-git checkout ovh-live
-git log --oneline -10
-git checkout <commit-hash> -- path/to/file
-```
+`rollback-main.sh` is the one that matches how the server actually deploys (it rolls back on
+`main` and restarts from the ecosystem file).
 
 ---
 

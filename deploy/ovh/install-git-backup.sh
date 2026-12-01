@@ -1,6 +1,27 @@
 #!/usr/bin/env bash
 # One-time setup: git init, deploy key, cron for auto Git backups.
 # Run as root: sudo bash deploy/ovh/install-git-backup.sh
+#
+# ─────────────────────────────────────────────────────────────────────────────
+# THE CRON THIS INSTALLS IS DELIBERATELY DISABLED ON THE LIVE OVH SERVER.
+# Disabled 2026-12-01. Re-running this script WILL silently re-enable it.
+#
+# Why: it never worked. The cron runs as ubuntu while /etc/horizon/git-backup.env
+# is 600 root:root inside a 700 root:root directory, so auto-git-backup.sh exited
+# at its config check on all 45,216 runs between 2026-06-27 and 2026-12-01 — zero
+# backups, and 6.3 MB of one repeated line in an unrotated log.
+#
+# Why it was not simply repaired: auto-git-backup.sh runs `git add -A` and pushes
+# every ten minutes, which would publish the server's UNTRACKED files to GitHub —
+# ~67 in horizon-backend and ~41 in horizon-frontend, including the _probe-* and
+# _tmp-* production diagnostics that carry live queries and customer identifiers.
+# .env is gitignored so credentials were never the exposure; everything else was.
+# It also fights github-deploy.sh, which resets the same checkouts to origin/main.
+#
+# Before running this again, decide what should happen to those untracked files,
+# and see deploy/ovh/README.md → "Step 7b". Backups of the original cron and a
+# log summary: /opt/horizon/retired-scripts.20261201T055322Z/
+# ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
