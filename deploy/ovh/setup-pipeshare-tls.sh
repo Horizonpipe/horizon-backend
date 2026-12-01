@@ -4,6 +4,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deploy/ovh/pm2-helpers.sh
+source "${SCRIPT_DIR}/pm2-helpers.sh"
+
 DOMAINS=(pipeshare.live www.pipeshare.live pipeshare.net www.pipeshare.net)
 PRIMARY=pipeshare.live
 OVH_IP=40.160.72.39
@@ -59,9 +62,14 @@ if [[ -f "$ENV" ]]; then
     echo "SAAS_CPANEL_BASE_URL=${SAAS_ORIGIN}"
     echo "CORS_ORIGINS=${CORS}"
   } > "$ENV"
-  chown horizon:horizon "$ENV" 2>/dev/null || chown ubuntu:ubuntu "$ENV" 2>/dev/null || true
+  # .env must end up readable by the account PM2 runs as, or the app comes back with no
+  # config. This used to try a `horizon` user that does not exist and swallow both the
+  # failure and the fallback's, leaving the file owned by root at mode 600.
+  chown "${PM2_USER}:${PM2_USER}" "$ENV"
   chmod 600 "$ENV"
-  sudo -u horizon pm2 reload horizon-backend 2>/dev/null || pm2 reload horizon-backend
+  # restart --update-env, because the whole point above was to rewrite PUBLIC_ORIGIN and
+  # CORS_ORIGINS; a plain reload leaves the running workers on the old values.
+  pm2_deploy restart horizon-backend --update-env
 fi
 
 echo ""
