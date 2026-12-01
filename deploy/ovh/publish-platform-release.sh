@@ -8,6 +8,9 @@
 # Requires: aws CLI, tar, git, HP_DEPLOYMENT_MODE=non-saas, Wasabi credentials in .env
 set -euo pipefail
 
+# shellcheck source=deploy/ovh/pm2-helpers.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pm2-helpers.sh"
+
 ROOT="${HP_REPO_ROOT:-/opt/horizon}"
 BACKEND_DIR="${ROOT}/horizon-backend"
 FRONTEND_DIR="${ROOT}/horizon-frontend"
@@ -156,6 +159,16 @@ else
 fi
 
 if command -v git >/dev/null 2>&1; then
-  git -C "$BACKEND_DIR" tag -f "platform-v${NEXT_VERSION}" 2>/dev/null || true
-  git -C "$FRONTEND_DIR" tag -f "platform-v${NEXT_VERSION}" 2>/dev/null || true
+  # These tags are how you find the commit a release shipped from, so a failure is worth
+  # seeing — but by this point the artifacts are uploaded and the version is registered,
+  # so it must not abort the publish either. Hence: visible warning, non-fatal.
+  #
+  # Run as the deploy user. Run as root this leaves root-owned files under .git/refs/tags,
+  # which the next deploy cannot write — that is exactly where the root-owned
+  # platform-v0.0.69..78 tags in both repos came from.
+  for repo_dir in "$BACKEND_DIR" "$FRONTEND_DIR"; do
+    if ! run_as_deploy_user git -C "$repo_dir" tag -f "platform-v${NEXT_VERSION}"; then
+      echo "[publish] WARNING: could not tag platform-v${NEXT_VERSION} in ${repo_dir}" >&2
+    fi
+  done
 fi

@@ -9,9 +9,18 @@ REPO_ROOT="/opt/horizon"
 BACKEND="$REPO_ROOT/horizon-backend"
 FRONTEND="$REPO_ROOT/horizon-frontend"
 DEPLOY_KEY="$REPO_ROOT/.ssh/github_ovh_deploy"
+FRONTEND_KEY="${HP_FRONTEND_DEPLOY_KEY:-$REPO_ROOT/.ssh/github_ovh_frontend}"
 WEBHOOK_SECRET="${GITHUB_WEBHOOK_SECRET:-hp-ovh-webhook-$(openssl rand -hex 24)}"
 
-export GIT_SSH_COMMAND="ssh -i ${DEPLOY_KEY} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+# Git and npm run as the deploy user. As root they leave root-owned .git entries and
+# node_modules that the next deploy cannot write. sudo drops the environment, so the key
+# is passed per call rather than exported.
+git_as_deploy_user() {
+  local key="$1"; shift
+  run_as_deploy_user env \
+    GIT_SSH_COMMAND="ssh -i ${key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+    git "$@"
+}
 
 mkdir -p /var/log/horizon
 touch /var/log/horizon/ops-events.jsonl
@@ -20,15 +29,13 @@ chown ubuntu:ubuntu /var/log/horizon /var/log/horizon/ops-events.jsonl 2>/dev/nu
 ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null || true
 
 echo "[deploy] backend pull"
-cd "$BACKEND"
-git fetch origin main
-git reset --hard origin/main
-npm install --omit=dev
+git_as_deploy_user "$DEPLOY_KEY" -C "$BACKEND" fetch origin main
+git_as_deploy_user "$DEPLOY_KEY" -C "$BACKEND" reset --hard origin/main
+run_as_deploy_user bash -lc "cd '$BACKEND' && npm install --omit=dev"
 
 echo "[deploy] frontend pull"
-cd "$FRONTEND"
-git fetch origin main
-git reset --hard origin/main
+git_as_deploy_user "$FRONTEND_KEY" -C "$FRONTEND" fetch origin main
+git_as_deploy_user "$FRONTEND_KEY" -C "$FRONTEND" reset --hard origin/main
 
 chmod +x "$BACKEND/deploy/ovh/"*.sh 2>/dev/null || true
 
