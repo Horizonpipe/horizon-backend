@@ -2,8 +2,9 @@
 
 const { normalizeRelPath, mapCompanyGrantToPortalGrant } = require('./company-permissions.service');
 const { relPathMatchesGrant } = require('./portal-files.routes');
-const { canManagePortalExtras } = require('./capabilities');
-const { TENANT_USERS_WHERE_SQL, tenantUserFilterParams } = require('./lib/saas-tenant-scope');
+const { canAccessAdminPanel, canManagePortalExtras } = require('./capabilities');
+const { canGrantPathAccess } = require('./lib/account-admin');
+const { resolveActorTenantScope } = require('./lib/saas-tenant-scope');
 const {
   normalizeFolderAccessMode,
   initUserGrantsSchema,
@@ -19,6 +20,7 @@ const {
   listPsrScopeHolders,
   listPipesyncGrantsForClient,
   listRoleBasedViewers,
+  listShareAccounts,
   addFolderGrantForUser,
   removeFolderGrantForUser,
   removePsrScopeForUser
@@ -150,6 +152,31 @@ function registerUserGrantsRoutes(app, { pool, requireAuth, requireAdminPanelAcc
 
   const requireUserAdmin = requireAdminPanelOrTenantUserManagement || requireAdminPanelAccess;
 
+  function requestHost(req) {
+    return String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
+  }
+
+  function actorIsCustomer(user) {
+    return cleanString(user?.accountType || user?.account_type).toLowerCase() === 'customer';
+  }
+
+  async function requireFolderShareActor(req, res, next) {
+    try {
+      if (!req.user) return jsonError(res, 401, 'Authentication required');
+      if (actorIsCustomer(req.user)) return jsonError(res, 403, 'A customer cannot grant access.');
+      if (!canGrantPathAccess(req.user)) return requireUserAdmin(req, res, next);
+      if (!req.tenantScope) {
+        const scope = await resolveActorTenantScope(pool, req.user, { requestHost: requestHost(req) });
+        req.tenantScope = scope && scope.mode === 'tenant' ? scope : { mode: 'platform' };
+      }
+      req.folderShareCompanyOnly = canAccessAdminPanel(req.user) !== true;
+      return next();
+    } catch (error) {
+      console.error('[user-folder-grants] share auth error:', error);
+      return jsonError(res, 500, error.message || 'Could not check who can share.');
+    }
+  }
+
   function grantScopeAllowed(req, clientId, jobId) {
     const scope = req.tenantScope;
     if (!scope || scope.mode !== 'tenant') return true;
@@ -181,19 +208,30 @@ function registerUserGrantsRoutes(app, { pool, requireAuth, requireAdminPanelAcc
     }
   });
 
-  app.post('/users/:id/folder-grants', requireAuth, requireUserAdmin, async (req, res) => {
+  app.get('/company/share-accounts', requireAuth, requireFolderShareActor, async (req, res) => {
+    try {
+      const accounts = await listShareAccounts(pool, req.user.id, req.tenantScope);
+      return res.json({ success: true, accounts });
+    } catch (error) {
+      console.error('[user-folder-grants] share accounts error:', error);
+      return jsonError(res, 500, error.message || 'Could not load people for this company.');
+    }
+  });
+
+  app.post('/users/:id/folder-grants', requireAuth, requireFolderShareActor, async (req, res) => {
     try {
       const userId = cleanString(req.params.id);
       const clientId = cleanString(req.body?.clientId ?? req.body?.client_id);
       const jobId = cleanString(req.body?.jobId ?? req.body?.job_id);
       const pathPrefix = normalizeRelPath(req.body?.pathPrefix ?? req.body?.path ?? '');
-      const rawMode = req.body?.accessMode ?? req.body?.access_mode ?? '';
+      const accessMode = cleanString(req.body?.accessMode ?? req.body?.access_mode).toLowerCase();
+      const recursive = !(req.body?.recursive === false || req.body?.recursive === 'false' || req.body?.recursive === 0);
       if (!userId) return jsonError(res, 400, 'User id is required');
       if (!clientId || !jobId) return jsonError(res, 400, 'Choose a client workspace before sharing folders.');
       if (!pathPrefix) return jsonError(res, 400, 'Pick a folder to share.');
-      // An unreadable level is refused rather than quietly handed out as full access.
-      const accessMode = cleanString(rawMode) ? normalizeFolderAccessMode(rawMode) : 'full';
-      if (!accessMode) return jsonError(res, 400, 'Choose one access level.');
+      if (accessMode && accessMode !== 'view' && accessMode !== 'view_download' && accessMode !== 'full') {
+        return jsonError(res, 400, 'Choose view only, view and download, or full access.');
+      }
       if (!grantScopeAllowed(req, clientId, jobId)) {
         return jsonError(res, 403, 'That folder is outside your workspace.');
       }
@@ -201,17 +239,25 @@ function registerUserGrantsRoutes(app, { pool, requireAuth, requireAdminPanelAcc
         const allowed = await assertUserIdInTenantScope(pool, userId, req.tenantScope);
         if (!allowed) return jsonError(res, 403, 'That user is outside your workspace.');
       }
-      const recursive = req.body?.recursive !== false;
-      const grant = await addFolderGrantForUser(pool, userId, clientId, jobId, pathPrefix, {
-        accessMode,
-        recursive
-      });
+      if (req.folderShareCompanyOnly === true) {
+        const companyAccounts = await listShareAccounts(pool, req.user.id, req.tenantScope);
+        if (!companyAccounts.some((account) => account.id === userId)) {
+          return jsonError(res, 403, 'That person is not in this company.');
+        }
+      }
+      const grantOptions = {};
+      if (accessMode) grantOptions.accessMode = accessMode;
+      if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'recursive')) grantOptions.recursive = recursive;
+      const grant = await addFolderGrantForUser(pool, userId, clientId, jobId, pathPrefix, grantOptions);
+      const leveled = Boolean(accessMode);
+      const fileGrant = grant.recursive === false;
+      let message = 'Folder shared. They can see that folder and everything inside it.';
+      if (leveled && fileGrant) message = 'File shared. They can open that file at the access you chose.';
+      else if (leveled) message = 'Folder shared. They can open that folder, and the files inside it, at the access you chose.';
       return res.status(201).json({
         success: true,
         grant,
-        message: recursive
-          ? `Folder shared — ${ACCESS_LABELS[accessMode]}. They can see that folder and everything inside it.`
-          : `Shared — ${ACCESS_LABELS[accessMode]}.`
+        message
       });
     } catch (error) {
       console.error('[user-folder-grants] add user error:', error);
@@ -241,49 +287,6 @@ function registerUserGrantsRoutes(app, { pool, requireAuth, requireAdminPanelAcc
     } catch (error) {
       console.error('[user-folder-grants] delete user error:', error);
       return jsonError(res, error.status || 500, error.message || 'Could not remove that folder share.');
-    }
-  });
-
-  /**
-   * The people the right-click Add user window may offer.
-   * A tenant owner sees only their own virtualbox; the platform side leaves out accounts
-   * pinned to someone else's tenant, so no window ever lists users from another company.
-   */
-  app.get('/company/share-accounts', requireAuth, requireUserAdmin, async (req, res) => {
-    try {
-      const scope = req.tenantScope;
-      const columns = `CAST(id AS text) AS user_id, username, display_name, email, is_admin, account_type, employee_role`;
-      let sql = `SELECT ${columns} FROM users WHERE LOWER(BTRIM(COALESCE(username, ''))) <> 'portal-users'`;
-      const params = [];
-      if (scope && scope.mode === 'tenant') {
-        const tenantParams = tenantUserFilterParams(scope);
-        if (!tenantParams) return jsonError(res, 403, 'That workspace could not be read.');
-        sql += ` AND ${TENANT_USERS_WHERE_SQL}`;
-        params.push(...tenantParams);
-      } else {
-        sql += ` AND COALESCE(portal_files_client_id, '') NOT LIKE 'tenant-%'`;
-      }
-      sql += ` ORDER BY LOWER(COALESCE(display_name, username)), LOWER(username)`;
-      const r = await pool.query(sql, params);
-      const accounts = r.rows
-        .filter((row) => cleanString(row.username))
-        .map((row) => {
-          const person = personFromUserRow(row, row.user_id);
-          return {
-            // The picker reads `id`; `userId` matches every other grant payload.
-            id: person.userId,
-            userId: person.userId,
-            name: person.name,
-            username: person.username,
-            accountType: person.accountType,
-            email: cleanString(row.email),
-            isAdmin: row.is_admin === true
-          };
-        });
-      return res.json({ success: true, accounts });
-    } catch (error) {
-      console.error('[user-folder-grants] share-accounts error:', error);
-      return jsonError(res, error.status || 500, error.message || 'Could not load the people in this company.');
     }
   });
 

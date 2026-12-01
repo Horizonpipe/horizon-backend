@@ -3,8 +3,17 @@
 const {
   normalizeRelPath,
   mapCompanyGrantToPortalGrant,
-  accessModeToCompanyFlags
+  accessModeToCompanyFlags,
+  loadUserCompanyMembership
 } = require('./company-permissions.service');
+
+const FULL_SHARE_FLAGS = {
+  canView: true,
+  canEdit: true,
+  canDelete: true,
+  canUpload: true,
+  canDownload: true
+};
 
 function cleanString(v) {
   return String(v ?? '').trim();
@@ -123,6 +132,114 @@ async function listFolderGrantsForUser(pool, userId, clientId, jobId) {
   return r.rows.map(serializeUserFolderGrantRow);
 }
 
+function flagsForShareAccessMode(raw) {
+  const mode = String(raw || '').trim().toLowerCase();
+  if (mode !== 'view' && mode !== 'view_download' && mode !== 'full') {
+    const err = new Error('Choose view only, view and download, or full access.');
+    err.status = 400;
+    throw err;
+  }
+  return accessModeToCompanyFlags(mode);
+}
+
+function flagsForGrantOptions(options) {
+  const mode = String(options?.accessMode || '').trim();
+  if (!mode) return { ...FULL_SHARE_FLAGS };
+  return flagsForShareAccessMode(mode);
+}
+
+function looksLikeInternalShareLabel(value) {
+  const label = String(value || '').trim();
+  if (!label) return true;
+  if (/^portal-users$/i.test(label)) return true;
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(label)) return true;
+  if (/^\d{6,}$/.test(label)) return true;
+  return false;
+}
+
+function presentShareAccount(row) {
+  const username = String(row.username || '').trim();
+  if (!username || looksLikeInternalShareLabel(username)) return null;
+  const composed = [row.first_name, row.last_name]
+    .map((part) => String(part || '').trim())
+    .filter(Boolean)
+    .join(' ');
+  const display = String(row.display_name || '').trim();
+  let name = '';
+  if (display && !looksLikeInternalShareLabel(display)) name = display;
+  else if (composed && !looksLikeInternalShareLabel(composed)) name = composed;
+  else name = username;
+  const accountType = String(row.account_type || 'employee').toLowerCase() === 'customer' ? 'customer' : 'employee';
+  return {
+    id: String(row.id),
+    name,
+    username,
+    accountType
+  };
+}
+
+async function listShareAccounts(pool, actorId, tenantScope) {
+  const id = String(actorId || '').trim();
+  if (!id) return [];
+  let result;
+  if (tenantScope?.mode === 'tenant' && tenantScope.companyId && tenantScope.portalClientId) {
+    const { tenantUsersWhereSql } = require('./lib/saas-tenant-scope');
+    const where = tenantUsersWhereSql(1);
+    result = await pool.query(
+      `SELECT u.id, u.username, u.display_name, u.first_name, u.last_name, u.account_type
+       FROM users u
+       WHERE CAST(u.id AS text) <> $3
+         AND LOWER(COALESCE(u.account_type, 'employee')) IN ('employee', 'customer')
+         AND ${where}
+       ORDER BY LOWER(COALESCE(NULLIF(BTRIM(u.display_name), ''), u.username)), LOWER(u.username)`,
+      [String(tenantScope.portalClientId), String(tenantScope.companyId), id]
+    );
+  } else {
+    const membership = await loadUserCompanyMembership(pool, id);
+    const companyId = String(membership?.companyId || '').trim();
+    if (companyId) {
+      result = await pool.query(
+        `SELECT u.id, u.username, u.display_name, u.first_name, u.last_name, u.account_type
+         FROM users u
+         WHERE CAST(u.id AS text) <> $2
+           AND LOWER(COALESCE(u.account_type, 'employee')) IN ('employee', 'customer')
+           AND (
+             EXISTS (
+               SELECT 1 FROM user_company_membership m
+               WHERE CAST(m.user_id AS text) = CAST(u.id AS text)
+                 AND m.company_id = $1::uuid
+             )
+             OR (
+               LOWER(COALESCE(u.account_type, '')) = 'customer'
+               AND NOT EXISTS (
+                 SELECT 1 FROM user_company_membership m
+                 WHERE CAST(m.user_id AS text) = CAST(u.id AS text)
+                   AND m.company_id <> $1::uuid
+               )
+               AND (
+                 u.portal_files_client_id IS NULL
+                 OR BTRIM(u.portal_files_client_id) = ''
+                 OR LOWER(BTRIM(u.portal_files_client_id)) = 'portal-users'
+               )
+             )
+           )
+         ORDER BY LOWER(COALESCE(NULLIF(BTRIM(u.display_name), ''), u.username)), LOWER(u.username)`,
+        [companyId, id]
+      );
+    } else {
+      result = await pool.query(
+        `SELECT id, username, display_name, first_name, last_name, account_type
+         FROM users
+         WHERE CAST(id AS text) <> $1
+           AND LOWER(COALESCE(account_type, 'employee')) IN ('employee', 'customer')
+         ORDER BY LOWER(COALESCE(NULLIF(BTRIM(display_name), ''), username)), LOWER(username)`,
+        [id]
+      );
+    }
+  }
+  return result.rows.map(presentShareAccount).filter(Boolean);
+}
+
 /**
  * Share one path with one person at the level the Add user window offered.
  * @param {{ accessMode?: string, recursive?: boolean }} [options]
@@ -134,9 +251,8 @@ async function addFolderGrantForUser(pool, userId, clientId, jobId, pathPrefix, 
     err.status = 400;
     throw err;
   }
-  const mode = normalizeFolderAccessMode(options.accessMode) || 'full';
-  const flags = accessModeToCompanyFlags(mode);
-  const recursive = options.recursive !== false;
+  const flags = flagsForGrantOptions(options);
+  const recursive = options?.recursive === false ? false : true;
   const r = await pool.query(
     `INSERT INTO user_folder_grants
       (user_id, app, client_id, job_id, path_prefix, psr_scope_level, psr_city, recursive,
@@ -668,10 +784,12 @@ module.exports = {
   listPsrScopeHolders,
   listPipesyncGrantsForClient,
   listRoleBasedViewers,
+  listShareAccounts,
   addFolderGrantForUser,
   removeFolderGrantForUser,
   removePsrScopeForUser,
   jobHasDirectUserFolderGrants,
   saveUserFolderGrantsForScope,
-  syncPsrScopeForUserGrant
+  syncPsrScopeForUserGrant,
+  flagsForShareAccessMode
 };

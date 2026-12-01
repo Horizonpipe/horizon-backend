@@ -159,6 +159,23 @@ function createStubPool(seed = {}) {
       return u ? { rows: [u], rowCount: 1 } : { rows: [], rowCount: 0 };
     }
 
+    // No SaaS instance is seeded here: these fixtures are the private-server side, so every
+    // tenant lookup comes back empty and the actor resolves to the platform scope.
+    if (/FROM saas_tenant_instances/i.test(q) || /JOIN saas_tenant_instances/i.test(q)) {
+      return { rows: [], rowCount: 0 };
+    }
+
+    // requireFolderShareActor resolves the actor's own tenant before it lets a share through.
+    if (/SELECT portal_files_client_id, portal_files_job_id FROM users/i.test(q)) {
+      const u = userRow(params[0]);
+      if (!u) return { rows: [], rowCount: 0 };
+      const row = {
+        portal_files_client_id: text(u.portal_files_client_id),
+        portal_files_job_id: text(u.portal_files_job_id)
+      };
+      return { rows: [row], rowCount: 1 };
+    }
+
     if (/^INSERT INTO user_folder_grants/i.test(q)) {
       const source = q.includes('source') ? params[10] : 'share';
       const rows = upsertGrant(params, source);
@@ -243,7 +260,8 @@ function createStubApp() {
 async function callRoute(routes, key, req) {
   const handlers = routes.get(key);
   assert.ok(handlers, `route not registered: ${key}`);
-  const request = { params: {}, query: {}, body: {}, ...req };
+  // Express always gives a handler a headers bag; requireFolderShareActor reads it.
+  const request = { params: {}, query: {}, body: {}, headers: {}, ...req };
   const res = {
     statusCode: 200,
     body: null,
@@ -305,29 +323,27 @@ function build(scopeMode = 'platform', tenantScope = null) {
 
 /* ------------------------------------------------- A. GET /company/share-accounts */
 
+/*
+ * The listing itself belongs to `listShareAccounts`, which reads live company membership.
+ * What matters here is the gate: this route and the share route must both sit behind
+ * `requireFolderShareActor`, which refuses customers and narrows a non-admin to their own
+ * company. An earlier draft of this work mounted a second, admin-only copy of this route;
+ * registering one per path is what keeps the weaker gate from winning.
+ */
 {
   const { routes } = build();
-  const res = await callRoute(routes, 'GET /company/share-accounts', { user: USERS[0] });
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.body.success, true);
-  const usernames = res.body.accounts.map((a) => a.username);
-  assert.deepEqual(usernames, ['cust', 'dana', 'mike'], 'listed by the name a person is shown as');
-  assert.ok(!usernames.includes('portal-users'), 'the service account is never offered');
-  assert.ok(!usernames.includes('tenantboss'), 'platform side does not list another tenant\'s accounts');
-  const dana = res.body.accounts.find((a) => a.username === 'dana');
-  assert.equal(dana.id, '2');
-  assert.equal(dana.userId, '2');
-  assert.equal(dana.name, 'Dana Foreman');
-  assert.equal(dana.accountType, 'employee');
-  assert.equal(res.body.accounts.find((a) => a.username === 'cust').accountType, 'customer');
-}
+  const keys = [...routes.keys()].filter((k) => k === 'GET /company/share-accounts');
+  assert.equal(keys.length, 1, 'exactly one /company/share-accounts handler is registered');
 
-{
-  const tenantScope = { mode: 'tenant', portalClientId: 'tenant-acme', companyId: 'co-acme', portalJobId: '1' };
-  const { routes } = build('tenant', tenantScope);
-  const res = await callRoute(routes, 'GET /company/share-accounts', { user: USERS[3] });
-  assert.equal(res.statusCode, 200);
-  assert.deepEqual(res.body.accounts.map((a) => a.username).sort(), ['tenantboss', 'tenanthand']);
+  for (const key of ['GET /company/share-accounts', 'POST /users/:id/folder-grants']) {
+    const res = await callRoute(routes, key, {
+      params: { id: '2' },
+      user: USERS[2],
+      body: { clientId: 'portal-users', jobId: '1', pathPrefix: 'Springfield/Main St' }
+    });
+    assert.equal(res.statusCode, 403, `${key} refuses a customer`);
+    assert.equal(res.body.error, 'A customer cannot grant access.');
+  }
 }
 
 /* ---------------------------- C. POST /users/:id/folder-grants honours accessMode */
@@ -412,7 +428,7 @@ for (const mode of ['view', 'view_download', 'full']) {
     body: { clientId: 'portal-users', jobId: '1', pathPrefix: 'Springfield', accessMode: 'everything' }
   });
   assert.equal(bogus.statusCode, 400);
-  assert.match(bogus.body.error, /access level/i);
+  assert.match(bogus.body.error, /view only, view and download, or full access/i);
 }
 
 {

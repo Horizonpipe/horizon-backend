@@ -16,7 +16,10 @@ const {
   extractCustomerFromDb3,
   resolveCityForAutosyncPsr,
   isPrimaryWinCanDb3Name,
-  guessMetaObjectKey
+  guessMetaObjectKey,
+  matchExistingClient,
+  systemFromPipeUse,
+  OFFICE_REVIEW_STATUSES
 } = require('./lib/autosync-psr-ingest');
 const { parseDb3OffThread } = require('./lib/db3-parse-offthread');
 const { withWasabiSlot } = require('./lib/wasabi-call-gate');
@@ -30,6 +33,8 @@ const {
 const { registerUserGrantsRoutes } = require('./user-grants.routes');
 const { createAutoImportPlugin } = require('./auto-import-plugin.routes');
 const { registerSignupRoutes } = require('./signup.routes');
+const { registerCustomerAccessRoutes } = require('./customer-access.routes');
+const { matchExistingCompany, normalizeCompanyRole, assignMatchedCompany } = require('./lib/customer-access');
 const { registerAccountRoutes } = require('./account.routes');
 const { registerSaasTenantRoutes } = require('./saas-tenant.routes');
 const { registerSaasBillingWebhook, registerSaasBillingRoutes } = require('./saas-billing.routes');
@@ -42,6 +47,8 @@ const { registerOvhOpsWebhook, registerOvhOpsRoutes } = require('./ovh-ops.route
 const { registerCustomerSupportRoutes } = require('./customer-support.routes');
 const { registerJobScheduleRoutes } = require('./job-schedule.routes');
 const { registerProjectSyncRoutes } = require('./project-sync.routes');
+const { registerSmsRoutes } = require('./sms.routes');
+const { ensureOperationalSmsSchema, ensureTwilioInboundWebhook } = require('./lib/operational-sms');
 const { startMetricsCollector, isOvhOpsEnabled } = require('./ovh-ops.service');
 const { loadUserCompanyMembership, normalizeAppFeatures } = require('./company-permissions.service');
 const {
@@ -60,6 +67,7 @@ const {
   HOSTING_TIERS,
   TAB_ROLE_KEYS
 } = require('./capabilities');
+const { canManageUserAccounts, canGrantAccountClearance } = require('./lib/account-admin');
 const {
   resolveDeploymentProfile,
   getPublicDeploymentConfig,
@@ -71,6 +79,7 @@ const { resolveStorageBackend } = require('./lib/portal-storage-backend');
 const {
   buildAdminAttachmentStorageKey,
   buildPipesyncPlanPageStorageKey,
+  buildPipesyncPlanFolderStorageKey,
   buildPipesyncPlanWorkspaceSaveStorageKey,
   isAllowedAdminAttachmentContentType,
   isValidPipesyncPlanPageStorageKey,
@@ -84,6 +93,11 @@ const {
   normalizeAdminFilesForPersist,
   hydrateAdminReportOrAssetRows
 } = require('./admin-attachments-wasabi');
+const {
+  planAccessForRequest,
+  restrictPlanViewPayload,
+  userMayReadPlanStorageKey
+} = require('./lib/plan-crew-access');
 const {
   resolveTenantStorageContext,
   assertKeyWithinTenantRoot
@@ -711,12 +725,46 @@ const WASABI_SIGNUP_PRIMARY_MAX_SNAPSHOT_AGE_MS = Math.max(
 );
 const WASABI_STATE_INCLUDE_ALL_TABLES =
   String(process.env.WASABI_STATE_INCLUDE_ALL_TABLES || '1').trim().toLowerCase() !== '0';
+/**
+ * Postgres-only file metadata. Nothing reads these from latest.json, but a full-table
+ * snapshot copies them into every worker (uploaded-by is tens of MB, ufid registry too).
+ * Set WASABI_STATE_INCLUDE_HEAVY_TABLES=1 to put them back in the snapshot.
+ */
+const WASABI_STATE_HEAVY_TABLES = [
+  'portal_object_uploaded_by',
+  'portal_ufid_registry',
+  'portal_ufid_counters',
+  'portal_ufid_copy_lineage'
+];
 const WASABI_STATE_EXCLUDE_TABLES = new Set(
   String(process.env.WASABI_STATE_EXCLUDE_TABLES || '')
     .split(',')
     .map((v) => String(v || '').trim())
     .filter(Boolean)
 );
+if (String(process.env.WASABI_STATE_INCLUDE_HEAVY_TABLES || '0').trim() !== '1') {
+  for (const tableName of WASABI_STATE_HEAVY_TABLES) WASABI_STATE_EXCLUDE_TABLES.add(tableName);
+}
+function isClusterBackgroundLeader() {
+  const direct = process.env.NODE_APP_INSTANCE;
+  if (direct !== undefined && direct !== null && String(direct).trim() !== '') {
+    return String(direct) === '0';
+  }
+  // PM2 cluster stores NODE_APP_INSTANCE inside the pm2_env JSON, not as its own variable.
+  try {
+    const raw = process.env.pm2_env;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const inst = parsed && parsed.NODE_APP_INSTANCE;
+      if (inst !== undefined && inst !== null && String(inst).trim() !== '') {
+        return String(inst) === '0';
+      }
+    }
+  } catch {
+    /* pm2_env is optional */
+  }
+  return true;
+}
 const wasabiStateClient = createWasabiStateClient();
 
 const ADMIN_ATTACHMENT_MAX_BYTES = Math.max(
@@ -2666,7 +2714,22 @@ function portalPermissionsWhitelistHas(username) {
 
 function enforcePortalScopePolicyForUser(user, portalScopes) {
   if (!user || (user.portalFilesAccessGranted !== true && user.autosyncMasterGranted !== true)) return [];
-  return dedupePortalScopes(portalScopes);
+  const scopes = dedupePortalScopes(portalScopes);
+  const model = deriveAccountModel({
+    accountType: user.accountType,
+    employeeRole: user.employeeRole,
+    isAdmin: user.isAdmin,
+    roles: user.roles,
+    username: user.username,
+    displayName: user.displayName,
+    selfSignup: user.selfSignup
+  });
+  if (model.accountType !== ACCOUNT_TYPES.CUSTOMER) return scopes;
+  return scopes.filter((row) => {
+    const client = String(row.clientId || '').trim().toLowerCase();
+    const job = String(row.jobId || '').trim();
+    return !(client === 'portal-users' && job === '2');
+  });
 }
 
 function parseProductTutorialsSeen(row) {
@@ -2818,12 +2881,21 @@ function normalizeUser(row, context = {}) {
 
   let portalFilesClientId;
   let portalFilesJobId;
-  if (!portalScopeDefaultsOk) {
+  const customerOnEmployeeFolder =
+    accountModel.accountType === ACCOUNT_TYPES.CUSTOMER &&
+    explicitClient.toLowerCase() === 'portal-users' &&
+    explicitJob === '2';
+  const explicitClientForUser = customerOnEmployeeFolder ? 'portal-users' : explicitClient;
+  const explicitJobForUser = customerOnEmployeeFolder ? '8' : explicitJob;
+  if (hasExplicitScope && !selfSignup) {
+    portalFilesClientId = explicitClientForUser;
+    portalFilesJobId = explicitJobForUser;
+  } else if (!portalScopeDefaultsOk) {
     portalFilesClientId = undefined;
     portalFilesJobId = undefined;
   } else if (hasExplicitScope) {
-    portalFilesClientId = explicitClient;
-    portalFilesJobId = explicitJob;
+    portalFilesClientId = explicitClientForUser;
+    portalFilesJobId = explicitJobForUser;
   } else if (selfSignup) {
     // Self-signup users must be explicitly scoped by admin before any portal file visibility.
     portalFilesClientId = undefined;
@@ -2859,6 +2931,9 @@ function normalizeUser(row, context = {}) {
     company: row.company || undefined,
     title: row.title || undefined,
     phone: row.phone || undefined,
+    smsConsent: row.sms_consent === true || row.smsConsent === true,
+    smsOptedOut: !!(row.sms_opted_out_at || row.smsOptedOutAt),
+    accountAdminClearance: row.account_admin_clearance === true || row.accountAdminClearance === true,
     emailVerified: row.email_verified !== false,
     tenantPurchaser: isTenantPurchaser,
     subscriptionStatus: context.subscriptionStatus || undefined,
@@ -3910,6 +3985,128 @@ async function deleteDailyReportById(id) {
   return result.rows.length > 0;
 }
 
+// ----- Vac operator events (Android app timeline) ---------------------------
+const VAC_EVENT_ACTIVITIES = new Set(['getting_water', 'jetting_line', 'dumping']);
+const VAC_EVENT_STATUSES = new Set(['active', 'completed', 'cancelled']);
+
+function sanitizeVacEventInput(raw, defaults = {}) {
+  const activity = cleanString(raw?.activity).toLowerCase();
+  if (!VAC_EVENT_ACTIVITIES.has(activity)) {
+    throw new Error(`Invalid activity '${activity}'. Expected one of: getting_water, jetting_line, dumping.`);
+  }
+  const status = VAC_EVENT_STATUSES.has(cleanString(raw?.status).toLowerCase())
+    ? cleanString(raw.status).toLowerCase()
+    : 'active';
+  const startAt = raw?.start_at ? new Date(raw.start_at) : null;
+  if (!startAt || Number.isNaN(startAt.getTime())) {
+    throw new Error('start_at is required (ISO-8601).');
+  }
+  const endAtRaw = raw?.end_at ? new Date(raw.end_at) : null;
+  const endAt = endAtRaw && !Number.isNaN(endAtRaw.getTime()) ? endAtRaw : null;
+  let duration = raw?.duration_seconds;
+  if (duration == null && endAt) {
+    duration = Math.max(0, Math.round((endAt.getTime() - startAt.getTime()) / 1000));
+  }
+  const clientEventId = cleanString(raw?.client_event_id);
+  if (!clientEventId) {
+    throw new Error('client_event_id is required (device-side UUID for idempotent sync).');
+  }
+  return {
+    client_event_id: clientEventId,
+    operator_id: cleanString(raw?.operator_id || defaults.operator_id || ''),
+    operator_name: cleanString(raw?.operator_name || defaults.operator_name || ''),
+    client: cleanString(raw?.client).toUpperCase(),
+    city: cleanString(raw?.city).toUpperCase(),
+    jobsite: cleanString(raw?.jobsite),
+    activity,
+    start_at: startAt.toISOString(),
+    end_at: endAt ? endAt.toISOString() : null,
+    duration_seconds: duration == null ? null : Math.max(0, Math.round(Number(duration) || 0)),
+    status,
+    notes: cleanString(raw?.notes),
+    device_id: cleanString(raw?.device_id),
+    app_version: cleanString(raw?.app_version)
+  };
+}
+
+async function upsertVacOperatorEvent(input) {
+  const row = sanitizeVacEventInput(input);
+  // ON CONFLICT by client_event_id so the Android app can safely retry sync.
+  const q = `
+    INSERT INTO vac_operator_events (
+      client_event_id, operator_id, operator_name, client, city, jobsite,
+      activity, start_at, end_at, duration_seconds, status, notes, device_id, app_version
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+    ON CONFLICT (client_event_id) DO UPDATE SET
+      operator_id = EXCLUDED.operator_id,
+      operator_name = EXCLUDED.operator_name,
+      client = EXCLUDED.client,
+      city = EXCLUDED.city,
+      jobsite = EXCLUDED.jobsite,
+      activity = EXCLUDED.activity,
+      start_at = EXCLUDED.start_at,
+      end_at = EXCLUDED.end_at,
+      duration_seconds = EXCLUDED.duration_seconds,
+      status = EXCLUDED.status,
+      notes = EXCLUDED.notes,
+      device_id = EXCLUDED.device_id,
+      app_version = EXCLUDED.app_version,
+      updated_at = NOW()
+    RETURNING *`;
+  const params = [
+    row.client_event_id,
+    row.operator_id,
+    row.operator_name,
+    row.client,
+    row.city,
+    row.jobsite,
+    row.activity,
+    row.start_at,
+    row.end_at,
+    row.duration_seconds,
+    row.status,
+    row.notes,
+    row.device_id,
+    row.app_version
+  ];
+  const result = await pool.query(q, params);
+  return result.rows[0];
+}
+
+async function listVacOperatorEvents({ from, to, operatorId, jobsite, limit } = {}) {
+  const where = [];
+  const params = [];
+  if (from) {
+    params.push(from);
+    where.push(`start_at >= $${params.length}`);
+  }
+  if (to) {
+    params.push(to);
+    where.push(`start_at <= $${params.length}`);
+  }
+  if (operatorId) {
+    params.push(String(operatorId));
+    where.push(`operator_id = $${params.length}`);
+  }
+  if (jobsite) {
+    params.push(String(jobsite));
+    where.push(`jobsite = $${params.length}`);
+  }
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const lim = Math.min(Math.max(Number(limit) || 2000, 1), 10000);
+  params.push(lim);
+  const q = `SELECT * FROM vac_operator_events ${whereSql} ORDER BY start_at DESC LIMIT $${params.length}`;
+  const result = await pool.query(q, params);
+  return result.rows;
+}
+
+function vacOperatorIdentityFromReq(req) {
+  const u = req?.user || {};
+  const id = String(u.id || u.username || '').trim();
+  const name = String(u.displayName || u.username || '').trim();
+  return { operator_id: id, operator_name: name };
+}
+
 async function createJobsiteAsset(assetInput) {
   let created = null;
   const wrote = await tryWasabiStateWrite('create-jobsite-asset', async (data) => {
@@ -4244,6 +4441,16 @@ function normalizeStatus(status) {
   }
   if (['could-not-locate', 'could not locate', 'ni', 'not installed'].includes(value)) return 'could-not-locate';
   if (['jetted', 'vac/jetted'].includes(value)) return 'jetted';
+  if (
+    ['repairs-pending', 'reviewed, repairs pending', 'reviewed repairs pending'].includes(value)
+  ) {
+    return 'repairs-pending';
+  }
+  if (
+    ['repairs-complete', 'reviewed, repairs complete', 'reviewed repairs complete'].includes(value)
+  ) {
+    return 'repairs-complete';
+  }
   return 'neutral';
 }
 
@@ -4260,6 +4467,8 @@ function statusLabel(status) {
     case 'quicklock-installed': return 'Quicklock Installed';
     case 'could-not-locate': return 'Not Installed';
     case 'jetted': return 'Jetted';
+    case 'repairs-pending': return 'Reviewed, Repairs pending';
+    case 'repairs-complete': return 'Reviewed, Repairs Complete';
     default: return 'Unmarked';
   }
 }
@@ -4731,7 +4940,8 @@ async function readFreshUserFromPostgresById(userId, options = {}) {
   const ownerCtx = await getSaasOwnerSessionContext(pool, id);
   const result = await pool.query(
     `SELECT id, username, display_name, is_admin, account_type, employee_role, roles, must_change_password, portal_files_client_id, portal_files_job_id,
-            portal_permissions_access, portal_files_access_granted, autosync_master_granted, self_signup, email, first_name, last_name, company, title, phone, email_verified,
+            portal_permissions_access, portal_files_access_granted, autosync_master_granted, self_signup, email, first_name, last_name, company, title, phone, account_admin_clearance, email_verified,
+            sms_consent, sms_consent_at, sms_opted_out_at,
             product_tutorials_seen, portal_workspace_layouts, user_prefs
      FROM users
      WHERE CAST(id AS text) = $1
@@ -4924,6 +5134,19 @@ async function revokeSessionToken(token, reason = '') {
   }
 }
 
+const authWarnAt = new Map();
+function warnAuthLimited(code, message) {
+  const now = Date.now();
+  const prev = authWarnAt.get(code) || 0;
+  if (now - prev < 60000) return;
+  authWarnAt.set(code, now);
+  if (authWarnAt.size > 40) {
+    const oldest = authWarnAt.keys().next().value;
+    if (oldest) authWarnAt.delete(oldest);
+  }
+  console.warn(message);
+}
+
 async function readSession(token) {
   if (!token) return null;
   let wasabiPrimaryIssue = '';
@@ -4937,7 +5160,7 @@ async function readSession(token) {
         const sessionHit = await readSessionFromWasabiSnapshot(token, snapshot);
         if (sessionHit) {
           if (!fresh) {
-            console.warn('[auth] using stale Wasabi snapshot for session resolution');
+            warnAuthLimited('stale-snapshot', '[auth] using stale Wasabi snapshot for session resolution');
           }
           let freshUser = null;
           let pgRefreshError = null;
@@ -4965,7 +5188,8 @@ async function readSession(token) {
       wasabiPrimaryIssue = `snapshot_error:${error?.message || error}`;
     }
     if (WASABI_AUTH_PRIMARY_STRICT && wasabiPrimaryIssue) {
-      console.warn(
+      warnAuthLimited(
+        `primary-miss:${wasabiPrimaryIssue}`,
         `[auth] strict Wasabi primary miss (${wasabiPrimaryIssue}); falling back to Postgres lookup for session token`
       );
     }
@@ -4974,7 +5198,10 @@ async function readSession(token) {
     const sessionHit = await readSessionFromPostgres(token);
     if (sessionHit) {
       if (triedWasabiPrimary && wasabiPrimaryIssue) {
-        console.warn(`[auth] session resolved via Postgres fallback after Wasabi primary ${wasabiPrimaryIssue}`);
+        warnAuthLimited(
+          `pg-fallback:${wasabiPrimaryIssue}`,
+          `[auth] session resolved via Postgres fallback after Wasabi primary ${wasabiPrimaryIssue}`
+        );
       }
       return sessionHit.user;
     }
@@ -5135,8 +5362,16 @@ function requireAnyRole(roleKeys, message = 'Access denied for this feature') {
 function customerHasAssignedPsrScopes(user) {
   return normalizeAccountType(user?.accountType) === ACCOUNT_TYPES.CUSTOMER && Array.isArray(user?.psrScopes) && user.psrScopes.length > 0;
 }
+function customerBlockedFromOperatorTool(req, res) {
+  const model = deriveAccountModel(req.user || {});
+  if (model.accountType !== ACCOUNT_TYPES.CUSTOMER) return false;
+  res.status(403).json({ success: false, error: 'Customer accounts do not include this tool.' });
+  return true;
+}
+
 const requirePlannerAccess = (req, res, next) => {
   if (!req.user) return res.status(401).json({ success: false, error: 'Authentication required' });
+  if (customerBlockedFromOperatorTool(req, res)) return;
   if (isAdminUser(req.user)) return next();
   if (customerHasAssignedPsrScopes(req.user)) return next();
   const allowed = ['psrPlanner', 'psrViewer', 'psrDataEntry', 'camera', 'vac', 'simpleVac', 'pricingView', 'footageView'].some((k) =>
@@ -5147,6 +5382,7 @@ const requirePlannerAccess = (req, res, next) => {
 };
 const requirePsrViewerAccess = (req, res, next) => {
   if (!req.user) return res.status(401).json({ success: false, error: 'Authentication required' });
+  if (customerBlockedFromOperatorTool(req, res)) return;
   if (isAdminUser(req.user)) return next();
   if (customerHasAssignedPsrScopes(req.user)) return next();
   const allowed = ['psrViewer', 'psrDataEntry', 'psrPlanner', 'camera', 'vac', 'simpleVac', 'pricingView', 'footageView'].some((k) =>
@@ -5157,6 +5393,7 @@ const requirePsrViewerAccess = (req, res, next) => {
 };
 const requirePsrDataEntryAccess = (req, res, next) => {
   if (!req.user) return res.status(401).json({ success: false, error: 'Authentication required' });
+  if (customerBlockedFromOperatorTool(req, res)) return;
   if (isAdminUser(req.user)) return next();
   if (customerHasAssignedPsrScopes(req.user)) return next();
   const allowed = ['psrDataEntry', 'psrPlanner', 'camera', 'vac', 'simpleVac'].some((k) => userRoleEnabled(req.user, k));
@@ -5362,15 +5599,21 @@ async function ensureSchema() {
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS company TEXT`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS title TEXT`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS account_admin_clearance BOOLEAN NOT NULL DEFAULT false`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS access_clearance JSONB NOT NULL DEFAULT '{}'::jsonb`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT true`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS portal_files_access_granted BOOLEAN NOT NULL DEFAULT false`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS autosync_master_granted BOOLEAN NOT NULL DEFAULT false`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS self_signup BOOLEAN NOT NULL DEFAULT false`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS product_tutorials_seen JSONB NOT NULL DEFAULT '{}'::jsonb`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS portal_workspace_layouts JSONB NOT NULL DEFAULT '{}'::jsonb`,
-    `ALTER TABLE users ADD COLUMN IF NOT EXISTS user_prefs JSONB NOT NULL DEFAULT '{}'::jsonb`
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS user_prefs JSONB NOT NULL DEFAULT '{}'::jsonb`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS sms_consent BOOLEAN NOT NULL DEFAULT false`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS sms_consent_at TIMESTAMPTZ`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS sms_opted_out_at TIMESTAMPTZ`
   ];
   for (const query of userAlters) await pool.query(query);
+  await ensureOperationalSmsSchema(pool);
   await pool.query(`
     DO $$ BEGIN
       ALTER TABLE users DROP CONSTRAINT IF EXISTS users_username_key;
@@ -5732,6 +5975,37 @@ async function ensureSchema() {
     `ALTER TABLE jobsite_assets ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
   ];
   for (const query of assetAlters) await pool.query(query);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS vac_operator_events (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      client_event_id TEXT NOT NULL UNIQUE,
+      operator_id TEXT NOT NULL DEFAULT '',
+      operator_name TEXT NOT NULL DEFAULT '',
+      client TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL DEFAULT '',
+      jobsite TEXT NOT NULL DEFAULT '',
+      activity TEXT NOT NULL CHECK (activity IN ('getting_water','jetting_line','dumping')),
+      start_at TIMESTAMPTZ NOT NULL,
+      end_at TIMESTAMPTZ,
+      duration_seconds INTEGER,
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','completed','cancelled')),
+      notes TEXT NOT NULL DEFAULT '',
+      device_id TEXT NOT NULL DEFAULT '',
+      app_version TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_vac_events_start_at ON vac_operator_events (start_at DESC)`
+  );
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_vac_events_operator ON vac_operator_events (operator_id, start_at DESC)`
+  );
+  await pool.query(
+    `CREATE INDEX IF NOT EXISTS idx_vac_events_jobsite ON vac_operator_events (jobsite, start_at DESC)`
+  );
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS portal_path_grants (
@@ -6505,7 +6779,7 @@ app.get('/users', requireAuth, async (req, res) => {
       });
     }
 
-    let sql = `SELECT id, username, display_name, email, is_admin, account_type, employee_role, roles, must_change_password, portal_files_client_id, portal_files_job_id, portal_files_access_granted, autosync_master_granted, portal_permissions_access, self_signup
+    let sql = `SELECT id, username, display_name, email, is_admin, account_type, employee_role, roles, must_change_password, portal_files_client_id, portal_files_job_id, portal_files_access_granted, autosync_master_granted, portal_permissions_access, self_signup, phone, title, account_admin_clearance
        FROM users`;
     const params = [];
     if (scope.mode === 'tenant') {
@@ -7167,6 +7441,139 @@ app.post('/change-password', requireAuth, async (req, res) => {
   }
 });
 
+const BASE_PORTAL_CLIENT_ID = 'portal-users';
+const BASE_EMPLOYEE_PORTAL_JOB_ID = '2';
+const BASE_CUSTOMER_PORTAL_JOB_ID = '8';
+
+function companyRoleKeyForAccount(accountType, employeeRole) {
+  if (normalizeAccountType(accountType) === ACCOUNT_TYPES.CUSTOMER) return 'customer';
+  const role = normalizeEmployeeRole(employeeRole);
+  if (role === EMPLOYEE_ROLES.ADMIN || role === EMPLOYEE_ROLES.SUPERADMIN) return 'admin';
+  return 'employee';
+}
+
+/** Base file pair: employees use portal-users/2, customers use portal-users/8. */
+function basePortalWorkspaceForAccount(accountType, employeeRole) {
+  const customer = normalizeAccountType(accountType) === ACCOUNT_TYPES.CUSTOMER;
+  return {
+    clientId: BASE_PORTAL_CLIENT_ID,
+    jobId: customer ? BASE_CUSTOMER_PORTAL_JOB_ID : BASE_EMPLOYEE_PORTAL_JOB_ID,
+    companyRoleKey: companyRoleKeyForAccount(accountType, employeeRole)
+  };
+}
+
+function resolveStoredPortalWorkspace({
+  accountType,
+  employeeRole,
+  clientId,
+  jobId,
+  previousAccountType,
+  tenantScope
+}) {
+  const companyRoleKey = companyRoleKeyForAccount(accountType, employeeRole);
+  if (tenantScope?.mode === 'tenant' && cleanString(tenantScope.portalClientId)) {
+    return {
+      clientId: cleanString(clientId) || cleanString(tenantScope.portalClientId),
+      jobId: cleanString(jobId) || cleanString(tenantScope.portalJobId) || '1',
+      companyRoleKey
+    };
+  }
+  const want = basePortalWorkspaceForAccount(accountType, employeeRole);
+  const client = cleanString(clientId);
+  const job = cleanString(jobId);
+  if (!client || !job) return want;
+  const previous = previousAccountType ? normalizeAccountType(previousAccountType) : '';
+  const next = normalizeAccountType(accountType);
+  const typeChanged = previous && previous !== next;
+  if (
+    client.toLowerCase() === BASE_PORTAL_CLIENT_ID &&
+    (job === BASE_EMPLOYEE_PORTAL_JOB_ID || job === BASE_CUSTOMER_PORTAL_JOB_ID) &&
+    (typeChanged || (next === ACCOUNT_TYPES.CUSTOMER && job === BASE_EMPLOYEE_PORTAL_JOB_ID))
+  ) {
+    return want;
+  }
+  return { clientId: client, jobId: job, companyRoleKey };
+}
+
+async function resolveActorCompanyId(actorUserId) {
+  const membership = actorUserId ? await loadUserCompanyMembership(pool, actorUserId) : null;
+  if (membership?.companyId) return membership.companyId;
+  const named = await pool.query(
+    `SELECT id FROM companies
+     WHERE lower(name) = 'horizon pipe' OR lower(slug) = 'horizon-pipe'
+     LIMIT 1`
+  );
+  if (named.rows[0]?.id) return named.rows[0].id;
+  const anyCompany = await pool.query(`SELECT id FROM companies ORDER BY created_at ASC NULLS LAST LIMIT 1`);
+  return anyCompany.rows[0]?.id || null;
+}
+
+async function ensureUserCompanyMembership(userId, companyId, roleKey) {
+  const id = cleanString(userId);
+  const company = cleanString(companyId);
+  if (!id || !company) return;
+  const role = ['admin', 'employee', 'customer'].includes(String(roleKey || '')) ? roleKey : 'employee';
+  const existing = await pool.query(`SELECT 1 FROM user_company_membership WHERE user_id = $1 LIMIT 1`, [id]);
+  if (existing.rows.length) return;
+  await pool.query(
+    `INSERT INTO user_company_membership (user_id, company_id, role_key, override_folder_grants)
+     VALUES ($1, $2, $3, '[]'::jsonb)
+     ON CONFLICT (user_id) DO NOTHING`,
+    [id, company, role]
+  );
+}
+
+async function ensureUserPortalScope(userId, clientId, jobId, accountType) {
+  const id = cleanString(userId);
+  const client = cleanString(clientId);
+  const job = cleanString(jobId);
+  if (!id || !client || !job) return;
+  if (
+    normalizeAccountType(accountType) === ACCOUNT_TYPES.CUSTOMER &&
+    client.toLowerCase() === BASE_PORTAL_CLIENT_ID
+  ) {
+    await pool.query(
+      `DELETE FROM user_portal_scopes
+       WHERE user_id = $1 AND lower(BTRIM(client_id)) = 'portal-users' AND BTRIM(job_id) = '2'`,
+      [id]
+    );
+  }
+  await pool.query(
+    `INSERT INTO user_portal_scopes (user_id, client_id, job_id)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (user_id, client_id, job_id) DO NOTHING`,
+    [id, client, job]
+  );
+}
+
+function upsertSnapshotPortalScope(data, userId, clientId, jobId, accountType) {
+  const id = cleanString(userId);
+  const client = cleanString(clientId);
+  const job = cleanString(jobId);
+  if (!id || !client || !job) return;
+  let scopes = ensureSnapshotTable(data, 'user_portal_scopes');
+  if (normalizeAccountType(accountType) === ACCOUNT_TYPES.CUSTOMER) {
+    data.user_portal_scopes = scopes.filter(
+      (row) =>
+        !(
+          String(row.user_id || '') === id &&
+          String(row.client_id || '').trim().toLowerCase() === BASE_PORTAL_CLIENT_ID &&
+          String(row.job_id || '').trim() === BASE_EMPLOYEE_PORTAL_JOB_ID
+        )
+    );
+    scopes = ensureSnapshotTable(data, 'user_portal_scopes');
+  }
+  const exists = scopes.some(
+    (row) =>
+      String(row.user_id || '') === id &&
+      String(row.client_id || '').trim() === client &&
+      String(row.job_id || '').trim() === job
+  );
+  if (!exists) {
+    scopes.push({ user_id: id, client_id: client, job_id: job, created_at: nowIso() });
+  }
+}
+
 app.post('/create-user', requireAuth, requireAdminPanelOrTenantUserManagement, async (req, res) => {
   const username = cleanString(req.body?.username);
   const displayName = cleanString(req.body?.displayName || username);
@@ -7205,7 +7612,18 @@ app.post('/create-user', requireAuth, requireAdminPanelOrTenantUserManagement, a
   }
   if (accountType === ACCOUNT_TYPES.CUSTOMER) employeeRole = null;
   const isAdmin = employeeRole === EMPLOYEE_ROLES.ADMIN || employeeRole === EMPLOYEE_ROLES.SUPERADMIN;
-  const roles = legacyRolesForAccountModel({ accountType, employeeRole }, normalizeRoles(req.body?.roles));
+  const roles = legacyRolesForAccountModel(
+    { accountType, employeeRole },
+    Object.prototype.hasOwnProperty.call(req.body || {}, 'roles') ? req.body.roles : null
+  );
+  const workspace = resolveStoredPortalWorkspace({
+    accountType,
+    employeeRole,
+    clientId: '',
+    jobId: '',
+    previousAccountType: '',
+    tenantScope: req.tenantScope
+  });
   const email = cleanString(req.body?.email).toLowerCase();
 
   if (!username) {
@@ -7264,23 +7682,31 @@ app.post('/create-user', requireAuth, requireAdminPanelOrTenantUserManagement, a
         accountType,
         employeeRole,
         JSON.stringify(roles),
-        req.tenantScope?.mode === 'tenant' ? req.tenantScope.portalClientId : null,
-        req.tenantScope?.mode === 'tenant' ? req.tenantScope.portalJobId || '1' : null,
-        false,
+        workspace.clientId,
+        workspace.jobId,
+        true,
         email || null
       ]
     );
     insertedPgId = result.rows[0].id;
+    result.rows[0].portal_files_client_id = workspace.clientId;
+    result.rows[0].portal_files_job_id = workspace.jobId;
+    result.rows[0].portal_files_access_granted = true;
 
+    await ensureUserPortalScope(insertedPgId, workspace.clientId, workspace.jobId, accountType);
+    let companyNotice = '';
     if (req.tenantScope?.mode === 'tenant') {
-      await pool.query(
-        `INSERT INTO user_company_membership (user_id, company_id, role_key, override_folder_grants)
-         VALUES ($1, $2, 'employee', '[]'::jsonb)
-         ON CONFLICT (user_id) DO UPDATE
-         SET company_id = EXCLUDED.company_id,
-             updated_at = NOW()`,
-        [String(insertedPgId), req.tenantScope.companyId]
-      );
+      await ensureUserCompanyMembership(insertedPgId, req.tenantScope.companyId, workspace.companyRoleKey);
+    } else if (accountType !== ACCOUNT_TYPES.CUSTOMER) {
+      const companyId = await resolveActorCompanyId(req.user?.id);
+      await ensureUserCompanyMembership(insertedPgId, companyId, workspace.companyRoleKey);
+    } else {
+      const typedCompany = cleanString(req.body?.companyName || req.body?.company);
+      const roleKey = normalizeCompanyRole(req.body?.companyRoleKey || req.body?.roleKey, 'customer');
+      if (typedCompany) {
+        const matched = await matchExistingCompany(pool, insertedPgId, typedCompany, roleKey);
+        if (!matched.matched) companyNotice = matched.message;
+      }
     }
 
     /**
@@ -7307,9 +7733,9 @@ app.post('/create-user', requireAuth, requireAdminPanelOrTenantUserManagement, a
           employee_role: employeeRole,
           roles: normalizeRoles(roles),
           must_change_password: true,
-          portal_files_client_id: null,
-          portal_files_job_id: null,
-          portal_files_access_granted: false,
+          portal_files_client_id: workspace.clientId,
+          portal_files_job_id: workspace.jobId,
+          portal_files_access_granted: true,
           autosync_master_granted: false,
           self_signup: false,
           portal_permissions_access: false,
@@ -7318,6 +7744,7 @@ app.post('/create-user', requireAuth, requireAdminPanelOrTenantUserManagement, a
           created_at: nowIso(),
           updated_at: nowIso()
         });
+        upsertSnapshotPortalScope(data, insertedPgId, workspace.clientId, workspace.jobId, accountType);
       });
       if (!wrote) {
         console.warn(
@@ -7343,12 +7770,17 @@ app.post('/create-user', requireAuth, requireAdminPanelOrTenantUserManagement, a
     res.status(201).json({
       success: true,
       user,
-      message: assignedAtCreate
-        ? 'User created. They can sign in immediately with the assigned roles/permissions.'
-        : 'User created. They can sign in now, but no work access is assigned yet.'
+      ...(companyNotice ? { companyMatched: false, companyMessage: companyNotice } : {}),
+      message: companyNotice
+        ? `User created. ${companyNotice}`
+        : assignedAtCreate
+          ? 'User created. They can sign in immediately with the assigned roles/permissions.'
+          : 'User created. They can sign in now, but no work access is assigned yet.'
     });
   } catch (error) {
     if (insertedPgId) {
+      await pool.query('DELETE FROM user_portal_scopes WHERE user_id = $1', [String(insertedPgId)]).catch(() => {});
+      await pool.query('DELETE FROM user_company_membership WHERE user_id = $1', [String(insertedPgId)]).catch(() => {});
       await pool.query('DELETE FROM users WHERE id = $1', [insertedPgId]).catch(() => {});
     }
     console.error('CREATE USER ERROR:', error);
@@ -7378,6 +7810,9 @@ app.put('/users/:id', requireAuth, requireAdminPanelOrTenantUserManagement, asyn
   const legacyIsAdmin = req.body?.isAdmin === undefined ? null : !!req.body.isAdmin;
   const legacyRolesInput = req.body?.roles === undefined ? null : normalizeRoles(req.body.roles);
   const password = cleanString(req.body?.password || '');
+  if (password && !canManageUserAccounts(req.user)) {
+    return res.status(403).json({ success: false, error: 'You do not have clearance to change a password.' });
+  }
   const hasPortalScopeInPayload =
     Object.prototype.hasOwnProperty.call(req.body || {}, 'portalFilesClientId') ||
     Object.prototype.hasOwnProperty.call(req.body || {}, 'portalFilesJobId');
@@ -7590,9 +8025,21 @@ app.put('/users/:id', requireAuth, requireAdminPanelOrTenantUserManagement, asyn
 
     const nextPortalPermissionsAccess =
       nextIsAdmin && (hasPortalPermissionsPayload ? !!req.body.portalPermissionsAccess : true);
-    if (nextPortalFilesAccessGranted !== true && !nextAutosyncMasterGranted) {
-      nextPortalFilesClientId = null;
-      nextPortalFilesJobId = null;
+    const keepLockedSignup =
+      nextSelfSignup === true && nextPortalFilesAccessGranted !== true && !nextAutosyncMasterGranted;
+    if (!keepLockedSignup) {
+      const hadWorkspace = !!(cleanString(current.portal_files_client_id) && cleanString(current.portal_files_job_id));
+      const aligned = resolveStoredPortalWorkspace({
+        accountType: nextAccountType,
+        employeeRole: nextEmployeeRole,
+        clientId: nextPortalFilesClientId,
+        jobId: nextPortalFilesJobId,
+        previousAccountType: current.account_type,
+        tenantScope: req.tenantScope
+      });
+      nextPortalFilesClientId = aligned.clientId;
+      nextPortalFilesJobId = aligned.jobId;
+      if (!hadWorkspace && !hasAccessPayload) nextPortalFilesAccessGranted = true;
     }
 
     const passwordHash = password ? await bcrypt.hash(password, 10) : null;
@@ -7714,6 +8161,9 @@ app.put('/users/:id', requireAuth, requireAdminPanelOrTenantUserManagement, asyn
 
         const sessions = ensureSnapshotTable(data, 'auth_sessions');
         data.auth_sessions = sessions.filter((row) => String(row.user_id || '') !== String(id || ''));
+        if (!keepLockedSignup) {
+          upsertSnapshotPortalScope(data, id, nextPortalFilesClientId, nextPortalFilesJobId, nextAccountType);
+        }
       });
     }
 
@@ -7738,6 +8188,26 @@ app.put('/users/:id', requireAuth, requireAdminPanelOrTenantUserManagement, asyn
       pgRow.email = emailWrite.rows[0]?.email || null;
     }
     const updatedResult = { rows: [pgRow] };
+
+    if (!keepLockedSignup && nextPortalFilesClientId && nextPortalFilesJobId) {
+      await ensureUserPortalScope(id, nextPortalFilesClientId, nextPortalFilesJobId, nextAccountType);
+    }
+    const becamePlatformCustomer =
+      !hasCompanyPayload &&
+      req.tenantScope?.mode !== 'tenant' &&
+      normalizeAccountType(current.account_type) !== ACCOUNT_TYPES.CUSTOMER &&
+      nextAccountType === ACCOUNT_TYPES.CUSTOMER;
+    if (becamePlatformCustomer) {
+      await pool.query('DELETE FROM user_company_membership WHERE user_id = $1', [String(id)]);
+    } else if (
+      !hasCompanyPayload &&
+      !keepLockedSignup &&
+      (nextAccountType !== ACCOUNT_TYPES.CUSTOMER || req.tenantScope?.mode === 'tenant')
+    ) {
+      const companyId =
+        req.tenantScope?.mode === 'tenant' ? req.tenantScope.companyId : await resolveActorCompanyId(req.user?.id);
+      await ensureUserCompanyMembership(id, companyId, companyRoleKeyForAccount(nextAccountType, nextEmployeeRole));
+    }
 
     if (hasCompanyPayload) {
       const companyId = cleanString(req.body?.companyId);
@@ -7813,6 +8283,227 @@ app.post('/users/:id/elevate-horizon-admin', requireAuth, requireAdminPanelAcces
   }
 });
 
+async function assertAccountActor(req, res, id) {
+  if (!canManageUserAccounts(req.user)) {
+    res.status(403).json({ success: false, error: 'You do not have clearance to edit accounts.' });
+    return false;
+  }
+  if (req.tenantScope?.mode === 'tenant') {
+    const allowed = await assertUserIdInTenantScope(pool, id, req.tenantScope);
+    if (!allowed) {
+      res.status(403).json({ success: false, error: 'User is outside your workspace' });
+      return false;
+    }
+  }
+  return true;
+}
+
+app.put('/users/:id/account', requireAuth, requireAdminPanelOrTenantUserManagement, async (req, res) => {
+  const id = cleanString(req.params.id);
+  if (!id) return res.status(400).json({ success: false, error: 'User id is required' });
+  if (!(await assertAccountActor(req, res, id))) return;
+  const username = cleanString(req.body?.username);
+  const displayName = cleanString(req.body?.displayName || req.body?.name);
+  const phone = cleanString(req.body?.phone).slice(0, 40);
+  const title = cleanString(req.body?.title).slice(0, 80);
+  if (!username) return res.status(400).json({ success: false, error: 'Username is required' });
+  try {
+    const currentResult = await pool.query(
+      `SELECT id, username, display_name, is_admin, account_type, employee_role, phone, title, portal_files_client_id, portal_files_job_id, portal_files_access_granted, account_admin_clearance
+       FROM users WHERE CAST(id AS text) = $1 LIMIT 1`,
+      [id]
+    );
+    if (!currentResult.rows.length) return res.status(404).json({ success: false, error: 'User not found' });
+    const current = currentResult.rows[0];
+    const taken = await pool.query(
+      `SELECT id FROM users
+       WHERE LOWER(TRIM(username)) = LOWER(TRIM($1))
+         AND CAST(id AS text) <> $2
+         AND COALESCE(NULLIF(BTRIM(portal_files_client_id), ''), '__global__')
+           = COALESCE(NULLIF(BTRIM($3), ''), '__global__')
+       LIMIT 1`,
+      [username, id, current.portal_files_client_id || '']
+    );
+    if (taken.rows.length) return res.status(409).json({ success: false, error: 'Username already exists' });
+    const currentRole = String(current.employee_role || '').toLowerCase();
+    let nextType = normalizeAccountType(req.body?.accountType || current.account_type);
+    let nextRole = current.employee_role || null;
+    let nextIsAdmin = current.is_admin === true;
+    if (currentRole !== 'superadmin') {
+      if (nextType === 'customer') {
+        nextRole = null;
+        nextIsAdmin = false;
+      } else {
+        const requested = normalizeEmployeeRole(req.body?.employeeRole || '');
+        nextRole = requested && requested !== 'superadmin' ? requested : current.employee_role || 'camera_operator';
+        nextIsAdmin = nextRole === 'admin';
+      }
+    } else {
+      nextType = 'employee';
+      nextRole = 'superadmin';
+      nextIsAdmin = true;
+    }
+    let nextClearance = current.account_admin_clearance === true;
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, 'accountAdminClearance')) {
+      const requestedClearance = req.body.accountAdminClearance === true;
+      if (requestedClearance !== nextClearance && !canGrantAccountClearance(req.user)) {
+        return res.status(403).json({ success: false, error: 'Only a Super admin or the company Owner can grant account clearance.' });
+      }
+      nextClearance = requestedClearance;
+    }
+    const aligned = resolveStoredPortalWorkspace({
+      accountType: nextType,
+      employeeRole: nextRole,
+      clientId: current.portal_files_client_id,
+      jobId: current.portal_files_job_id,
+      previousAccountType: current.account_type,
+      tenantScope: req.tenantScope
+    });
+    const hadWorkspace = !!(cleanString(current.portal_files_client_id) && cleanString(current.portal_files_job_id));
+    const updated = await pool.query(
+      `UPDATE users
+       SET username = $2,
+           display_name = $3,
+           phone = $4,
+           title = $5,
+           account_type = $6,
+           employee_role = $7,
+           is_admin = $8,
+           account_admin_clearance = $9,
+           portal_files_client_id = $10,
+           portal_files_job_id = $11,
+           portal_files_access_granted = CASE WHEN $12::boolean THEN true ELSE portal_files_access_granted END,
+           updated_at = NOW()
+       WHERE CAST(id AS text) = $1
+       RETURNING id, username, display_name, email, is_admin, account_type, employee_role, roles, must_change_password, portal_files_client_id, portal_files_job_id, portal_files_access_granted, autosync_master_granted, portal_permissions_access, self_signup, phone, title, account_admin_clearance`,
+      [
+        id,
+        username,
+        displayName || username,
+        phone || null,
+        title || null,
+        nextType,
+        nextRole,
+        nextIsAdmin,
+        nextClearance,
+        aligned.clientId,
+        aligned.jobId,
+        !hadWorkspace
+      ]
+    );
+    await ensureUserPortalScope(id, aligned.clientId, aligned.jobId, nextType);
+    const becamePlatformCustomer =
+      req.tenantScope?.mode !== 'tenant' &&
+      normalizeAccountType(current.account_type) !== ACCOUNT_TYPES.CUSTOMER &&
+      nextType === ACCOUNT_TYPES.CUSTOMER;
+    if (becamePlatformCustomer) {
+      await pool.query('DELETE FROM user_company_membership WHERE user_id = $1', [String(id)]);
+    } else if (nextType !== ACCOUNT_TYPES.CUSTOMER || req.tenantScope?.mode === 'tenant') {
+      const companyId =
+        req.tenantScope?.mode === 'tenant' ? req.tenantScope.companyId : await resolveActorCompanyId(req.user?.id);
+      await ensureUserCompanyMembership(id, companyId, aligned.companyRoleKey);
+    }
+    const hasCompanyEdit =
+      Object.prototype.hasOwnProperty.call(req.body || {}, 'companyId') ||
+      Object.prototype.hasOwnProperty.call(req.body || {}, 'companyName');
+    if (hasCompanyEdit && req.tenantScope?.mode !== 'tenant') {
+      const typedCompany = cleanString(req.body?.companyName);
+      const companyId = cleanString(req.body?.companyId);
+      const roleKey = normalizeCompanyRole(req.body?.companyRoleKey || req.body?.roleKey, nextType);
+      if (companyId) {
+        await assignMatchedCompany(pool, id, companyId, roleKey);
+      } else if (typedCompany) {
+        const found = await matchExistingCompany(pool, id, typedCompany, roleKey);
+        if (!found.matched) {
+          return res.status(400).json({
+            success: false,
+            error: found.message || 'No company matches that name. The company was not created.'
+          });
+        }
+      } else {
+        await pool.query('DELETE FROM user_company_membership WHERE user_id = $1', [String(id)]);
+      }
+    }
+    await tryWasabiStateWrite('account-edit', async (data) => {
+      const users = ensureSnapshotTable(data, 'users');
+      const idx = users.findIndex((row) => String(row.id || '') === id);
+      if (idx < 0) return;
+      users[idx] = {
+        ...users[idx],
+        username,
+        display_name: displayName || username,
+        phone: phone || null,
+        title: title || null,
+        account_type: nextType,
+        employee_role: nextRole,
+        is_admin: nextIsAdmin,
+        account_admin_clearance: nextClearance,
+        portal_files_client_id: aligned.clientId,
+        portal_files_job_id: aligned.jobId,
+        portal_files_access_granted: !hadWorkspace ? true : users[idx].portal_files_access_granted === true,
+        updated_at: nowIso()
+      };
+      upsertSnapshotPortalScope(data, id, aligned.clientId, aligned.jobId, nextType);
+    });
+    const user = await attachScopesToUser(normalizeUser(updated.rows[0]));
+    return res.json({ success: true, user });
+  } catch (error) {
+    console.error('ACCOUNT EDIT ERROR:', error);
+    if (error.code === '23505') return res.status(409).json({ success: false, error: 'Username already exists' });
+    return res.status(500).json({ success: false, error: error.message || 'Account edit failed' });
+  }
+});
+
+function allowAdminPasswordChange(req, res) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    Promise.resolve(requireAdminPanelOrTenantUserManagement(req, res, () => finish(true))).then(
+      () => finish(false),
+      () => finish(false)
+    );
+  });
+}
+
+app.post('/users/:id/password', requireAuth, async (req, res) => {
+  const id = cleanString(req.params.id);
+  if (!id) return res.status(400).json({ success: false, error: 'User id is required' });
+  const isSelf = String(req.user?.id || '') === id;
+  if (!isSelf) {
+    const allowed = await allowAdminPasswordChange(req, res);
+    if (!allowed) return;
+    if (!(await assertAccountActor(req, res, id))) return;
+  }
+  const password = cleanString(req.body?.password || '');
+  if (password.length < 4) return res.status(400).json({ success: false, error: 'Type a new password.' });
+  try {
+    const hash = await bcrypt.hash(password, 10);
+    const updated = await pool.query(
+      `UPDATE users SET password = $2, must_change_password = false, updated_at = NOW()
+       WHERE CAST(id AS text) = $1 RETURNING id`,
+      [id, hash]
+    );
+    if (!updated.rowCount) return res.status(404).json({ success: false, error: 'User not found' });
+    await tryWasabiStateWrite('account-password', async (data) => {
+      const users = ensureSnapshotTable(data, 'users');
+      const idx = users.findIndex((row) => String(row.id || '') === id);
+      if (idx < 0) return;
+      users[idx] = { ...users[idx], password: hash, must_change_password: false, updated_at: nowIso() };
+    });
+    if (String(req.user?.id || '') !== id) {
+      await pool.query('DELETE FROM auth_sessions WHERE user_id = $1', [id]);
+    }
+    return res.json({ success: true });
+  } catch (error) {
+    console.error('ACCOUNT PASSWORD ERROR:', error);
+    return res.status(500).json({ success: false, error: error.message || 'Password change failed' });
+  }
+});
+
 app.delete('/users/:id', requireAuth, requireAdminPanelOrTenantUserManagement, async (req, res) => {
   const id = cleanString(req.params.id);
   if (!id) {
@@ -7823,6 +8514,9 @@ app.delete('/users/:id', requireAuth, requireAdminPanelOrTenantUserManagement, a
     if (!allowed) {
       return res.status(403).json({ success: false, error: 'User is outside your workspace' });
     }
+  }
+  if (!canManageUserAccounts(req.user)) {
+    return res.status(403).json({ success: false, error: 'You do not have clearance to delete an account.' });
   }
   if (String(req.user?.id || '') === id) {
     return res.status(400).json({ success: false, error: 'You cannot delete your own account.' });
@@ -8097,6 +8791,10 @@ app.get('/pipesync/plan-view', requireAuth, requirePsrViewerAccess, async (req, 
       lightRaw === 'true' ||
       lightRaw === 'yes'
     );
+    if (payload) {
+      const access = await planAccessForRequest(pool, req);
+      payload = restrictPlanViewPayload(payload, access);
+    }
     if (payload && wantHydrate) payload = await hydratePlanViewPayloadForResponse(payload, req);
     const updatedAt = [userRow?.updated_at, sharedRow?.updated_at].filter(Boolean).sort().reverse()[0] || null;
     return res.json({
@@ -8217,10 +8915,25 @@ app.post(
       if (!isAllowedAdminAttachmentContentType(contentType, 'pipesync-plan-view')) {
         return res.status(400).json({ success: false, error: 'Only images and PDF files are allowed for plan view.' });
       }
-      const storageKey =
-        reuseKey && isValidPipesyncPlanPageStorageKey(reuseKey, rootPrefix)
-          ? reuseKey
-          : buildPipesyncPlanPageStorageKey(fileName, rootPrefix);
+      const placeClient = cleanString(req.body?.client);
+      const placeCounty = cleanString(req.body?.county);
+      const placeCity = cleanString(req.body?.city);
+      let storageKey = '';
+      if (reuseKey && isValidPipesyncPlanPageStorageKey(reuseKey, rootPrefix)) {
+        storageKey = reuseKey;
+      } else if (placeClient && placeCounty && placeCity) {
+        try {
+          storageKey = buildPipesyncPlanFolderStorageKey(fileName, placeClient, placeCounty, placeCity, rootPrefix);
+        } catch (err) {
+          return res.status(400).json({
+            success: false,
+            error: err instanceof Error ? err.message : 'Client, county, and city are required'
+          });
+        }
+      } else {
+        // Installed desktop builds that predate the folder path still upload one whole PDF.
+        storageKey = buildPipesyncPlanPageStorageKey(fileName, rootPrefix);
+      }
       const signed = await presignAdminAttachmentPut(
         planS3,
         planBucket,
@@ -8273,6 +8986,26 @@ app.post(
   }
 );
 
+async function loadMergedPlanViewPayloadForAccess(req) {
+  const tables = await loadSnapshotTablesForRequest(req, false);
+  const rows = Array.isArray(tables[PIPESYNC_PLAN_VIEW_TABLE]) ? tables[PIPESYNC_PLAN_VIEW_TABLE] : [];
+  const un = pipesyncPlanViewUsernameKey(req.user);
+  const userIdx = findPlanViewRow(rows, un);
+  const sharedIdx = findPlanViewRow(rows, PIPESYNC_PLAN_VIEW_SHARED_USERNAME);
+  const userRow = userIdx >= 0 ? rows[userIdx] : null;
+  const sharedRow = sharedIdx >= 0 ? rows[sharedIdx] : null;
+  const userPayload =
+    userRow && userRow.payload && typeof userRow.payload === 'object' && !Array.isArray(userRow.payload)
+      ? userRow.payload
+      : null;
+  const sharedPayload =
+    sharedRow && sharedRow.payload && typeof sharedRow.payload === 'object' && !Array.isArray(sharedRow.payload)
+      ? sharedRow.payload
+      : null;
+  if (!userPayload && !sharedPayload) return null;
+  return mergePlanViewPayloads(sharedPayload, userPayload || { v: 2, imagePlan: {}, pdfMap: {} });
+}
+
 /** Presign GET for an existing plan-board PDF (or image) object when the client has storageKey but no view URL. */
 app.post(
   '/pipesync/plan-view/read-url',
@@ -8294,6 +9027,11 @@ app.post(
         assertKeyWithinTenantRoot(storageKey, rootPrefix);
       } catch {
         return res.status(403).json({ success: false, error: 'Forbidden' });
+      }
+      const access = await planAccessForRequest(pool, req);
+      const library = await loadMergedPlanViewPayloadForAccess(req);
+      if (!userMayReadPlanStorageKey(library, access, storageKey)) {
+        return res.status(403).json({ success: false, error: 'This plan is not on your crew list.' });
       }
       const { url } = await presignAdminAttachmentGet(
         planS3,
@@ -8339,8 +9077,15 @@ app.post(
       }
       const urls = {};
       const errors = {};
+      const access = await planAccessForRequest(pool, req);
+      const library = await loadMergedPlanViewPayloadForAccess(req);
       await mapPool(keys, PLAN_VIEW_HYDRATE_CONCURRENCY, async (storageKey) => {
         try {
+          if (!userMayReadPlanStorageKey(library, access, storageKey)) {
+            errors[storageKey] = 'This plan is not on your crew list.';
+            urls[storageKey] = '';
+            return;
+          }
           assertKeyWithinTenantRoot(storageKey, rootPrefix);
           const { url } = await presignAdminAttachmentGet(
             planS3,
@@ -9528,6 +10273,174 @@ app.delete('/daily-reports/:id', requireAuth, requireAdmin, async (req, res) => 
   }
 });
 
+// ----- Vac operator event routes (Android app timeline) ---------------------
+// Any authenticated user can read/write their own vac events. Admins can see all.
+
+/**
+ * Jobsites for the Android vac operator picker.
+ *
+ * Matches the desktop "Daily Logs" tab (job-schedule module → Daily Reports
+ * view) for a **single day** — the phone auto-picks today (the PC lets the
+ * user page through dates, the phone does not). Only jobs with a crew
+ * assignment covering the selected date are returned, and the set is
+ * visibility-sliced per user (crew members see their assigned jobs,
+ * managers/admins see everything).
+ *
+ * Query params (all optional):
+ *   date=YYYY-MM-DD   — override the date (defaults to today)
+ *   tzOffsetMinutes=N — operator's local offset from UTC in minutes, as
+ *                       produced by JS `new Date().getTimezoneOffset()` (so
+ *                       EST sends 300). Used to derive "today in the
+ *                       operator's wall clock" when the app doesn't pass an
+ *                       explicit date. Ignored if `date` is passed.
+ *   all=1             — return every visible job regardless of date
+ *                       (fallback for crews that forgot to schedule).
+ *
+ * Response: {success, date, scope, role, jobsites: [{job_id, client, city, jobsite}]}
+ */
+app.get('/vac-events/jobsites', requireAuth, async (req, res) => {
+  try {
+    const { loadBundle: loadScheduleBundle, tenantKey: scheduleTenantKey } =
+      require('./lib/job-schedule-store');
+
+    // Figure out which calendar date to filter to.
+    const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+    const todayFromOffset = (offsetMinStr) => {
+      const n = Number(offsetMinStr);
+      const offsetMs = Number.isFinite(n) ? n * 60 * 1000 : 0;
+      // JS getTimezoneOffset is UTC-local in minutes, so subtract to get local.
+      const d = new Date(Date.now() - offsetMs);
+      const z = (x) => String(x).padStart(2, '0');
+      return `${d.getUTCFullYear()}-${z(d.getUTCMonth() + 1)}-${z(d.getUTCDate())}`;
+    };
+    const wantAll = String(req.query.all ?? '').trim() === '1';
+    const rawDate = String(req.query.date ?? '').trim();
+    const date = isoDateRe.test(rawDate) ? rawDate : todayFromOffset(req.query.tzOffsetMinutes);
+
+    // No mail/sms needed for a read-only jobsite query.
+    const bundle = await loadScheduleBundle(pool, req.user, scheduleTenantKey(req.user, req), null, null);
+
+    // Set of jobIds that have an assignment covering `date`.
+    const jobIdsForDate = new Set();
+    for (const a of bundle.assignments || []) {
+      const start = a.startDate || '';
+      const end = a.endDate || start;
+      if (start && date >= start && date <= end) jobIdsForDate.add(a.jobId);
+    }
+
+    const clientNameById = new Map((bundle.clients || []).map((c) => [c.id, c.name || '']));
+    const map = new Map();
+    for (const job of bundle.jobs || []) {
+      if (!wantAll && !jobIdsForDate.has(job.id)) continue;
+      const client = String(clientNameById.get(job.clientId) || '').trim().toUpperCase();
+      const city = String(job.city || '').trim().toUpperCase();
+      const jobsite = String(job.projectName || '').trim();
+      if (!jobsite) continue;
+      const key = `${client}|${city}|${jobsite}`;
+      if (map.has(key)) continue;
+      map.set(key, { job_id: String(job.id || ''), client, city, jobsite, record_count: 1, completed_segments: 0 });
+    }
+
+    const jobsites = [...map.values()].sort((a, b) => {
+      const byClient = a.client.localeCompare(b.client);
+      if (byClient) return byClient;
+      const byCity = a.city.localeCompare(b.city);
+      if (byCity) return byCity;
+      return a.jobsite.localeCompare(b.jobsite);
+    });
+    res.json({
+      success: true,
+      jobsites,
+      date,
+      scope: wantAll ? 'all' : 'day',
+      role: bundle.role || 'unknown'
+    });
+  } catch (error) {
+    console.error('GET VAC JOBSITES ERROR:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+app.get('/vac-events', requireAuth, async (req, res) => {
+  try {
+    const from = cleanString(req.query.from);
+    const to = cleanString(req.query.to);
+    const jobsite = cleanString(req.query.jobsite);
+    const mine = String(req.query.mine || '').trim() === '1';
+    const limit = Number(req.query.limit) || 2000;
+    const operatorId = mine ? vacOperatorIdentityFromReq(req).operator_id : cleanString(req.query.operator_id);
+    const events = await listVacOperatorEvents({
+      from: from || null,
+      to: to || null,
+      operatorId: operatorId || null,
+      jobsite: jobsite || null,
+      limit
+    });
+    res.json({ success: true, events });
+  } catch (error) {
+    console.error('GET VAC EVENTS ERROR:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/vac-events', requireAuth, express.json({ limit: '2mb' }), async (req, res) => {
+  try {
+    const identity = vacOperatorIdentityFromReq(req);
+    const saved = await upsertVacOperatorEvent({ ...(req.body || {}), ...identity });
+    res.status(201).json({ success: true, event: saved });
+  } catch (error) {
+    console.error('CREATE VAC EVENT ERROR:', error);
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+// Batch upsert for the Android offline queue. Body: { events: [...] }
+// Each entry must carry client_event_id. Partial failures are reported per row.
+app.post('/vac-events/sync', requireAuth, express.json({ limit: '10mb' }), async (req, res) => {
+  const list = Array.isArray(req.body?.events) ? req.body.events : [];
+  if (!list.length) {
+    return res.status(400).json({ success: false, error: 'events[] is required' });
+  }
+  const identity = vacOperatorIdentityFromReq(req);
+  const accepted = [];
+  const rejected = [];
+  for (const raw of list) {
+    try {
+      const saved = await upsertVacOperatorEvent({ ...(raw || {}), ...identity });
+      accepted.push({ client_event_id: saved.client_event_id, id: saved.id, status: saved.status });
+    } catch (error) {
+      rejected.push({
+        client_event_id: cleanString(raw?.client_event_id) || null,
+        error: error.message || String(error)
+      });
+    }
+  }
+  res.json({ success: true, accepted, rejected, counts: { accepted: accepted.length, rejected: rejected.length } });
+});
+
+app.patch('/vac-events/:clientEventId', requireAuth, express.json({ limit: '1mb' }), async (req, res) => {
+  try {
+    const clientEventId = cleanString(req.params.clientEventId);
+    if (!clientEventId) {
+      return res.status(400).json({ success: false, error: 'Missing client_event_id' });
+    }
+    const existing = await pool.query(
+      'SELECT * FROM vac_operator_events WHERE client_event_id = $1 LIMIT 1',
+      [clientEventId]
+    );
+    if (!existing.rows.length) {
+      return res.status(404).json({ success: false, error: 'Event not found' });
+    }
+    const identity = vacOperatorIdentityFromReq(req);
+    const merged = { ...existing.rows[0], ...(req.body || {}), client_event_id: clientEventId, ...identity };
+    const saved = await upsertVacOperatorEvent(merged);
+    res.json({ success: true, event: saved });
+  } catch (error) {
+    console.error('PATCH VAC EVENT ERROR:', error);
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
 app.get('/jobsite-assets', requireAuth, requireFootageAccess, async (req, res) => {
   try {
     if (WASABI_APP_DATA_STORE_WASABI_ONLY) {
@@ -9705,6 +10618,42 @@ app.post(
     res.status(500).json({ success: false, error: error.message });
   }
 });
+
+app.post(
+  '/autosync/psr-ingest',
+  requireAuth,
+  upload.fields([
+    { name: 'file', maxCount: 1 },
+    { name: 'metaFile', maxCount: 1 }
+  ]),
+  async (req, res) => {
+    try {
+      const primaryFile = Array.isArray(req.files?.file) ? req.files.file[0] : req.file;
+      const metaUpload = Array.isArray(req.files?.metaFile) ? req.files.metaFile[0] : null;
+      if (!primaryFile?.buffer?.length) {
+        return res.status(400).json({ success: false, error: 'Upload a DB3 file.' });
+      }
+      const name = String(primaryFile.originalname || '');
+      if (!/\.db3$/i.test(name) && !/\.sqlite$/i.test(name) && !/\.db$/i.test(name)) {
+        return res.status(400).json({ success: false, error: 'Expected a DB3 project file.' });
+      }
+      const savedBy = cleanString(req.user?.displayName || req.user?.username || '') || 'AutoSync';
+      const result = await ingestAutosyncDb3ToPsr({
+        objectKey: name,
+        buffer: primaryFile.buffer,
+        metaBuffer: metaUpload?.buffer || null,
+        savedBy
+      });
+      if (result?.ok === false) {
+        return res.status(400).json({ success: false, ...result });
+      }
+      res.json({ success: true, ...result });
+    } catch (error) {
+      console.error('[autosync-psr] local ingest failed:', error?.message || error);
+      res.status(500).json({ success: false, error: error?.message || 'PSR ingest failed' });
+    }
+  }
+);
 
 app.post('/imports/wincan/commit', requireAuth, requireMike, async (req, res) => {
   try {
@@ -11526,9 +12475,44 @@ async function listKnownPlannerCities() {
   }
 }
 
+async function listKnownPlannerClients() {
+  try {
+    const snapshot = await loadWasabiLatestStateSnapshot(true);
+    if (snapshot?.data) {
+      const names = [
+        ...new Set(snapshotRows(snapshot, 'planner_records').map((r) => cleanString(r?.client)).filter(Boolean))
+      ];
+      if (names.length) return names;
+    }
+  } catch (error) {
+    console.warn('[autosync-psr] client list snapshot failed:', error?.message || error);
+  }
+  if (PLANNER_STORE_WASABI_ONLY) return [];
+  try {
+    const result = await pool.query(
+      `SELECT DISTINCT client FROM planner_records WHERE client IS NOT NULL AND TRIM(client) <> ''`
+    );
+    return result.rows.map((r) => cleanString(r.client)).filter(Boolean);
+  } catch (error) {
+    console.warn('[autosync-psr] client list query failed:', error?.message || error);
+    return [];
+  }
+}
+
+function latestSegmentVersionIndex(versions) {
+  const list = Array.isArray(versions) ? versions : [];
+  if (!list.length) return -1;
+  let idx = 0;
+  for (let i = 1; i < list.length; i += 1) {
+    if (String(list[i]?.createdAt || '') >= String(list[idx]?.createdAt || '')) idx = i;
+  }
+  return idx;
+}
+
 /**
- * After AutoSync uploads a primary .db3: parse sections, place under Customer/City/Job, upsert PSR rows.
- * Status = complete unless MSA or missing ending access (ACB/AMH/ADP/AEP/EOP) → needs-reviewed.
+ * After AutoSync uploads a primary .db3, or the desktop posts the same local file:
+ * parse sections and place them on the existing client / job / storm|sanitary layout.
+ * No pipes in the DB3 leaves the planner empty for that file.
  */
 async function ingestAutosyncDb3ToPsr({
   objectKey = '',
@@ -11547,156 +12531,203 @@ async function ingestAutosyncDb3ToPsr({
     return { ok: true, added: 0, updated: 0, reason: 'no-sections' };
   }
 
-  const projectName = cleanString(rows[0]?.project || '') || path.basename(String(objectKey || ''), '.db3') || 'NOT SET';
-  let customer = '';
-  for (const row of rows) {
-    customer = extractCustomerFromDb3(row?.db3Imported, projectName);
-    if (customer) break;
+  const placeable = rows.filter((row) => cleanString(row?.reference));
+  if (!placeable.length) {
+    return { ok: true, added: 0, updated: 0, reason: 'no-sections' };
   }
-  if (!customer) {
+
+  const projectName = cleanString(rows[0]?.project || '') || path.basename(String(objectKey || ''), '.db3') || 'NOT SET';
+  let projectCustomer = '';
+  for (const row of placeable) {
+    projectCustomer = extractCustomerFromDb3(row?.db3Imported, projectName);
+    if (projectCustomer) break;
+  }
+  if (!projectCustomer) {
     console.warn('[autosync-psr] no customer field; skipping placement', { projectName, objectKey });
     return { ok: false, error: 'missing-customer', projectName };
   }
 
   const knownCities = await listKnownPlannerCities();
-  const cityInfo = resolveCityForAutosyncPsr(projectName, rows[0]?.city || '', knownCities);
-  const targetCity = cityInfo.city || 'NOT SET';
+  const knownClients = await listKnownPlannerClients();
   const targetJobsite = normalizeJobsiteName(projectName);
-  const targetSystem = 'storm';
   const actor = cleanString(savedBy) || 'AutoSync';
+  const actorUser = { user: { displayName: actor, username: 'autosync' } };
 
-  let record;
-  const existingMatches = await findPlannerRecordsByScope(customer, targetCity, targetJobsite, {
-    latestOnly: true
-  });
-  if (existingMatches.length) {
-    record = existingMatches[0];
-  } else {
-    record = await createPlannerRecord(
-      {
-        record_date: new Date().toISOString().slice(0, 10),
-        client: customer,
-        city: targetCity,
-        street: cleanString(rows[0]?.street || ''),
-        jobsite: targetJobsite,
-        status: '',
-        saved_by: actor,
-        systems: { storm: [], sanitary: [] }
-      },
-      { user: { displayName: actor, username: 'autosync' } }
-    );
+  /** @type {Map<string, { client: string, city: string, citySource: string, rows: Array<{ row: any, system: 'storm'|'sanitary' }> }>} */
+  const groups = new Map();
+  for (const row of placeable) {
+    const lineCustomer = extractCustomerFromDb3(row?.db3Imported, '') || projectCustomer;
+    const matched = matchExistingClient(lineCustomer, knownClients);
+    const client = matched.client || lineCustomer;
+    const cityInfo = resolveCityForAutosyncPsr(projectName, row?.city || '', knownCities);
+    const city = cityInfo.city || 'NOT SET';
+    const pipe = systemFromPipeUse(row?.db3Imported);
+    const system = pipe.system === 'sanitary' ? 'sanitary' : 'storm';
+    const key = `${client.toLowerCase()}\t${city.toLowerCase()}\t${targetJobsite.toLowerCase()}`;
+    if (!groups.has(key)) {
+      groups.set(key, { client, city, citySource: cityInfo.source, rows: [] });
+    }
+    groups.get(key).rows.push({ row, system });
   }
-  ensureImportTargetSystemBranch(record, targetSystem);
-  const branch = Array.isArray(record.systems[targetSystem]) ? record.systems[targetSystem] : [];
-  record.systems[targetSystem] = branch;
 
   let added = 0;
   let updated = 0;
-  for (const row of rows) {
-    if (!row?.reference) continue;
-    const refLower = String(row.reference).trim().toLowerCase();
-    const reviewStatus = normalizeStatus(row.suggestedStatus || 'complete');
-    const reviewNote =
-      Array.isArray(row.reviewReasons) && row.reviewReasons.length
-        ? ` Auto-review: ${row.reviewReasons.join('; ')}.`
-        : '';
-    const identity = buildDb3DeterministicIdentity(row);
-    const existingIdx = branch.findIndex(
-      (seg) => String(seg?.reference || '').trim().toLowerCase() === refLower
-    );
-    if (existingIdx >= 0) {
-      const prev = branch[existingIdx];
-      const versions = Array.isArray(prev.versions) ? [...prev.versions] : [];
-      const latest = versions[0] && typeof versions[0] === 'object' ? { ...versions[0] } : null;
-      if (latest) {
-        latest.status = reviewStatus;
-        latest.notes = cleanString(`${latest.notes || ''}${reviewNote}`.trim()) || latest.notes;
-        versions[0] = latest;
-      } else {
-        versions.unshift(
-          defaultVersion(actor, {
-            status: reviewStatus,
-            recordedDate: record.record_date,
-            notes: `Updated from AutoSync DB3.${reviewNote}`
-          })
-        );
-      }
-      branch[existingIdx] = normalizeSegment(
+  /** @type {string[]} */
+  const recordIds = [];
+  for (const group of groups.values()) {
+    let record;
+    const existingMatches = await findPlannerRecordsByScope(group.client, group.city, targetJobsite, {
+      latestOnly: true
+    });
+    if (existingMatches.length) {
+      record = existingMatches[0];
+    } else {
+      record = await createPlannerRecord(
         {
-          ...prev,
-          reference: row.reference,
-          upstream: row.upstream,
-          downstream: row.downstream,
-          dia: row.dia,
-          material: row.material,
-          shape: row.shape,
-          length: row.length,
-          footage: row.length,
-          street: row.street || prev.street,
-          system: targetSystem,
-          db3Imported: row.db3Imported || prev.db3Imported,
-          db3DedupeKey: row.db3DedupeKey || identity.dedupeKey || prev.db3DedupeKey,
-          db3RowHash: row.db3RowHash || identity.dedupeHash || prev.db3RowHash,
-          versions
+          record_date: new Date().toISOString().slice(0, 10),
+          client: group.client,
+          city: group.city,
+          street: cleanString(group.rows[0]?.row?.street || ''),
+          jobsite: targetJobsite,
+          status: '',
+          saved_by: actor,
+          systems: { storm: [], sanitary: [] }
         },
-        actor
+        actorUser
       );
-      updated += 1;
-      continue;
+    }
+    if (!record.systems || typeof record.systems !== 'object') record.systems = { storm: [], sanitary: [] };
+    if (!Array.isArray(record.systems.storm)) record.systems.storm = [];
+    if (!Array.isArray(record.systems.sanitary)) record.systems.sanitary = [];
+
+    for (const item of group.rows) {
+      const row = item.row;
+      const targetSystem = item.system;
+      ensureImportTargetSystemBranch(record, targetSystem);
+      const branch = record.systems[targetSystem];
+      const refLower = String(row.reference).trim().toLowerCase();
+      const reviewStatus = normalizeStatus(row.suggestedStatus || 'complete');
+      const reviewNote =
+        Array.isArray(row.reviewReasons) && row.reviewReasons.length
+          ? ` Auto-review: ${row.reviewReasons.join('; ')}.`
+          : '';
+      const identity = buildDb3DeterministicIdentity(row);
+      let existingIdx = branch.findIndex(
+        (seg) => String(seg?.reference || '').trim().toLowerCase() === refLower
+      );
+      if (existingIdx < 0) {
+        const other = targetSystem === 'storm' ? 'sanitary' : 'storm';
+        const otherBranch = Array.isArray(record.systems[other]) ? record.systems[other] : [];
+        const otherIdx = otherBranch.findIndex(
+          (seg) => String(seg?.reference || '').trim().toLowerCase() === refLower
+        );
+        if (otherIdx >= 0) {
+          const moved = otherBranch.splice(otherIdx, 1)[0];
+          branch.push(moved);
+          existingIdx = branch.length - 1;
+        }
+      }
+      if (existingIdx >= 0) {
+        const prev = branch[existingIdx];
+        const versions = Array.isArray(prev.versions) ? [...prev.versions] : [];
+        const latestIdx = latestSegmentVersionIndex(versions);
+        const currentStatus = normalizeStatus(latestIdx >= 0 ? versions[latestIdx]?.status : '');
+        const keepOffice = OFFICE_REVIEW_STATUSES.has(currentStatus);
+        if (!keepOffice) {
+          if (latestIdx >= 0) {
+            const latest = { ...versions[latestIdx] };
+            latest.status = reviewStatus;
+            latest.notes = cleanString(`${latest.notes || ''}${reviewNote}`.trim()) || latest.notes;
+            versions[latestIdx] = latest;
+          } else {
+            versions.push(
+              defaultVersion(actor, {
+                status: reviewStatus,
+                recordedDate: record.record_date,
+                notes: `Updated from AutoSync DB3.${reviewNote}`
+              })
+            );
+          }
+        }
+        branch[existingIdx] = normalizeSegment(
+          {
+            ...prev,
+            reference: row.reference,
+            upstream: row.upstream,
+            downstream: row.downstream,
+            dia: row.dia,
+            material: row.material,
+            shape: row.shape,
+            length: row.length,
+            footage: row.length,
+            street: row.street || prev.street,
+            system: targetSystem,
+            db3Imported: row.db3Imported || prev.db3Imported,
+            db3DedupeKey: row.db3DedupeKey || identity.dedupeKey || prev.db3DedupeKey,
+            db3RowHash: row.db3RowHash || identity.dedupeHash || prev.db3RowHash,
+            versions
+          },
+          actor
+        );
+        updated += 1;
+        continue;
+      }
+
+      branch.push(
+        normalizeSegment(
+          {
+            id: crypto.randomUUID(),
+            reference: row.reference,
+            upstream: row.upstream,
+            downstream: row.downstream,
+            dia: row.dia,
+            material: row.material,
+            shape: row.shape,
+            length: row.length,
+            footage: row.length,
+            street: row.street,
+            system: targetSystem,
+            db3Imported: row.db3Imported,
+            db3DedupeKey: identity.dedupeKey,
+            db3RowHash: identity.dedupeHash,
+            versions: [
+              defaultVersion(actor, {
+                status: reviewStatus,
+                recordedDate: record.record_date,
+                notes: `Imported from AutoSync DB3.${reviewNote}`
+              })
+            ]
+          },
+          actor
+        )
+      );
+      added += 1;
     }
 
-    branch.push(
-      normalizeSegment(
-        {
-          id: crypto.randomUUID(),
-          reference: row.reference,
-          upstream: row.upstream,
-          downstream: row.downstream,
-          dia: row.dia,
-          material: row.material,
-          shape: row.shape,
-          length: row.length,
-          footage: row.length,
-          street: row.street,
-          system: targetSystem,
-          db3Imported: row.db3Imported,
-          db3DedupeKey: identity.dedupeKey,
-          db3RowHash: identity.dedupeHash,
-          versions: [
-            defaultVersion(actor, {
-              status: reviewStatus,
-              recordedDate: record.record_date,
-              notes: `Imported from AutoSync DB3.${reviewNote}`
-            })
-          ]
-        },
-        actor
-      )
-    );
-    added += 1;
+    record.saved_by = actor;
+    await persistRecord(record);
+    if (record.id) recordIds.push(String(record.id));
+    console.warn('[autosync-psr] ingest complete', {
+      objectKey,
+      customer: group.client,
+      city: group.city,
+      citySource: group.citySource,
+      jobsite: targetJobsite,
+      added,
+      updated,
+      sections: group.rows.length
+    });
   }
 
-  record.saved_by = actor;
-  await persistRecord(record);
-  console.warn('[autosync-psr] ingest complete', {
-    objectKey,
-    customer,
-    city: targetCity,
-    citySource: cityInfo.source,
-    jobsite: targetJobsite,
-    added,
-    updated,
-    sections: rows.length
-  });
   return {
     ok: true,
-    recordId: record.id,
-    customer,
-    city: targetCity,
+    recordId: recordIds[0] || '',
+    recordIds,
+    customer: groups.values().next().value?.client || projectCustomer,
     jobsite: targetJobsite,
     added,
     updated,
-    sections: rows.length
+    sections: placeable.length
   };
 }
 
@@ -11827,6 +12858,11 @@ registerUserGrantsRoutes(app, {
   requireAdminPanelOrTenantUserManagement,
   assertUserIdInTenantScope
 });
+registerCustomerAccessRoutes(app, {
+  pool,
+  requireAuth,
+  requireAdminPanelOrTenantUserManagement
+});
 registerSignupRoutes(app, {
   pool,
   query: querySignupDataWithWasabiFallback,
@@ -11874,7 +12910,9 @@ registerCustomerSupportRoutes(app, {
 registerJobScheduleRoutes(app, { pool, requireAuth });
 // PROJECT SYNC. Gated to Mike inside the router by `looksLikeMike`, not by role.
 registerProjectSyncRoutes(app, { requireAuth });
-if (isOvhOpsEnabled()) {
+require('./living-index.routes').registerLivingIndexRoutes(app, { requireAuth });
+registerSmsRoutes(app, { pool });
+if (isOvhOpsEnabled() && isClusterBackgroundLeader()) {
   startMetricsCollector();
   console.log('[ovh-ops] metrics collector started');
 }
@@ -12003,6 +13041,9 @@ ensureSchema()
     const httpServer = app.listen(PORT, () => {
       logDeploymentProfileAtStartup();
       console.log(`Horizon backend listening on port ${PORT}`);
+      void ensureTwilioInboundWebhook(pool).catch((error) => {
+        console.warn('[sms] inbound webhook was not updated:', error?.message || error);
+      });
     });
     // Longer than nginx keepalive (65s) so a reused connection is not closed under a new request (502).
     httpServer.keepAliveTimeout = 70000;
@@ -12010,7 +13051,9 @@ ensureSchema()
 
     if (wasabiStateClient && WASABI_STATE_BUCKET) {
       void (async () => {
-      await runWasabiStateSnapshot();
+      if (isClusterBackgroundLeader()) {
+        await runWasabiStateSnapshot();
+      }
       if (PLANNER_STORE_WASABI_ONLY || WASABI_APP_DATA_STORE_WASABI_ONLY) {
         if (!WASABI_WRITES_PRIMARY_ENABLED) {
           console.error(
@@ -12036,7 +13079,7 @@ ensureSchema()
         }
       }
       try {
-        const readiness = evaluateWasabiRuntimeReadiness(await loadWasabiLatestStateSnapshot(true));
+        const readiness = evaluateWasabiRuntimeReadiness(await loadWasabiLatestStateSnapshot(false));
         if (WASABI_ALL_READS_PRIMARY_ENABLED && !readiness.readyForAllReadsPrimary) {
           console.warn(
             `[wasabi-readiness] all-reads-primary enabled but not ready; missingTables=${readiness.missingRequiredTables.join(',') || 'none'}`
@@ -12049,9 +13092,11 @@ ensureSchema()
       } catch (error) {
         console.warn('[wasabi-readiness] boot readiness check failed:', error?.message || error);
       }
-      setInterval(() => {
-        void runWasabiStateSnapshot();
-      }, WASABI_STATE_SNAPSHOT_MS);
+      if (isClusterBackgroundLeader()) {
+        setInterval(() => {
+          void runWasabiStateSnapshot();
+        }, WASABI_STATE_SNAPSHOT_MS);
+      }
       setInterval(() => {
         void flushWasabiSqlMirrorQueue();
       }, WASABI_SQL_MIRROR_FLUSH_MS);
@@ -12061,7 +13106,7 @@ ensureSchema()
       console.log(
         `[wasabi-sql-mirror] enabled=${WASABI_SQL_MIRROR_ENABLED ? 'yes' : 'no'} prefix=${WASABI_SQL_MIRROR_PREFIX} flush=${WASABI_SQL_MIRROR_FLUSH_MS}ms buffer=${WASABI_SQL_MIRROR_MAX_BUFFER} skipTables=${Array.from(WASABI_SQL_MIRROR_SKIP_TABLE_SET).sort().join(',') || '(none)'}`
       );
-      void loadWasabiLatestStateSnapshot(true).catch((error) => {
+      void loadWasabiLatestStateSnapshot(false).catch((error) => {
         console.warn('[wasabi-state] boot snapshot preload failed:', error?.message || error);
       });
       })().catch((error) => {
