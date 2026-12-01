@@ -8,7 +8,10 @@ REF="${2:-HEAD~1}"
 REPO_ROOT="${HP_REPO_ROOT:-/opt/horizon}"
 BACKEND="${HP_BACKEND_DIR:-$REPO_ROOT/horizon-backend}"
 FRONTEND="${HP_FRONTEND_DIR:-$REPO_ROOT/horizon-frontend}"
-PM2_USER="${HP_PM2_USER:-ubuntu}"
+
+# shellcheck source=deploy/ovh/pm2-helpers.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pm2-helpers.sh"
+HP_BACKEND_DIR="$BACKEND"
 
 rollback_one() {
   local label="$1"
@@ -37,13 +40,10 @@ if [[ "$TARGET" == "backend" || "$TARGET" == "both" ]]; then
   npm install --omit=dev
 fi
 
-echo "[rollback] pm2 reload"
-if id "$PM2_USER" &>/dev/null; then
-  sudo -u "$PM2_USER" bash -lc "cd '$BACKEND' && pm2 reload deploy/ovh/ecosystem.config.cjs --update-env && pm2 save"
-else
-  cd "$BACKEND"
-  pm2 reload deploy/ovh/ecosystem.config.cjs --update-env || pm2 restart horizon-backend --update-env
-  pm2 save || true
-fi
+echo "[rollback] pm2 restart"
+# Restart, not reload: a rollback can move routes, and reload leaves the old
+# workers' route table in place.
+pm2_ecosystem restart
+pm2_deploy save
 
 echo "[rollback] done"

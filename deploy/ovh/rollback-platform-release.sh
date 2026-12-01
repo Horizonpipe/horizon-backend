@@ -15,7 +15,10 @@ BACKEND_DIR="${ROOT}/horizon-backend"
 FRONTEND_DIR="${ROOT}/horizon-frontend"
 ENV_FILE="${BACKEND_DIR}/.env"
 STAGING="/tmp/hp-platform-rollback-${TARGET}-${VERSION}-$$"
-PM2_USER="${HP_PM2_USER:-ubuntu}"
+
+# shellcheck source=deploy/ovh/pm2-helpers.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pm2-helpers.sh"
+HP_BACKEND_DIR="$BACKEND_DIR"
 
 cleanup() { rm -rf "$STAGING"; }
 trap cleanup EXIT
@@ -89,13 +92,10 @@ if [[ "$TARGET" == "backend" ]]; then
   npm install --omit=dev
 fi
 
-echo "[rollback-release] pm2 reload…"
-if id "$PM2_USER" &>/dev/null; then
-  sudo -u "$PM2_USER" bash -lc "cd '$BACKEND_DIR' && pm2 reload deploy/ovh/ecosystem.config.cjs --update-env && pm2 save"
-else
-  cd "$BACKEND_DIR"
-  pm2 reload deploy/ovh/ecosystem.config.cjs --update-env || pm2 restart horizon-backend --update-env
-  pm2 save || true
-fi
+echo "[rollback-release] pm2 restart…"
+# Restart, not reload: rolling a release back can move routes, and reload leaves
+# the old workers' route table in place.
+pm2_ecosystem restart
+pm2_deploy save
 
 echo "[rollback-release] ${TARGET} restored to v${VERSION}."

@@ -13,12 +13,18 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG="${GIT_BACKUP_CONFIG:-/etc/horizon/git-backup.env}"
 
+# shellcheck source=deploy/ovh/pm2-helpers.sh
+source "${SCRIPT_DIR}/pm2-helpers.sh"
+
 if [[ ! -f "$CONFIG" ]]; then
   echo "Missing $CONFIG — run install-git-backup.sh first" >&2
   exit 1
 fi
 # shellcheck disable=SC1090
 source "$CONFIG"
+
+# The config owns the backend path; keep the pm2 helpers pointed at the same one.
+HP_BACKEND_DIR="${BACKEND_DIR:-$HP_BACKEND_DIR}"
 
 export GIT_SSH_COMMAND="ssh -i ${GIT_SSH_KEY} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
 
@@ -66,13 +72,16 @@ fi
 if [[ "$TARGET" == "both" ]]; then
   rollback_repo backend "$REF"
   rollback_repo frontend "$REF"
-  echo "[both] restarting horizon-backend …"
-  pm2 restart horizon-backend --update-env || true
+  # `list` only prints commits, so it must not restart anything.
+  if [[ "$REF" != "list" ]]; then
+    echo "[both] restarting horizon-backend …"
+    pm2_deploy restart horizon-backend --update-env
+  fi
 else
   rollback_repo "$TARGET" "$REF"
   if [[ "$TARGET" == "backend" && "$REF" != "list" ]]; then
     echo "[backend] restarting horizon-backend …"
-    pm2 restart horizon-backend --update-env || true
+    pm2_deploy restart horizon-backend --update-env
   fi
 fi
 
