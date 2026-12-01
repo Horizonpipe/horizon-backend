@@ -134,49 +134,25 @@ aws_cp "$BACKEND_TAR" "$BE_KEY"
 GIT_SHA="$(git -C "$BACKEND_DIR" rev-parse --short HEAD 2>/dev/null || true)"
 GIT_BRANCH="$(git -C "$BACKEND_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
 
-PAYLOAD="$STAGING/payload.json"
-TITLE="$TITLE" DESCRIPTION="$DESCRIPTION" NEXT_VERSION="$NEXT_VERSION" \
-GIT_SHA="$GIT_SHA" GIT_BRANCH="$GIT_BRANCH" FE_KEY="$FE_KEY" BE_KEY="$BE_KEY" \
-DRAFT_FILE="$DRAFT_FILE" PAYLOAD="$PAYLOAD" node <<'NODE'
-const fs = require('fs');
-let title = process.env.TITLE || '';
-let description = process.env.DESCRIPTION || '';
-let changeLog = [];
-try {
-  if (process.env.DRAFT_FILE && fs.existsSync(process.env.DRAFT_FILE)) {
-    const draft = JSON.parse(fs.readFileSync(process.env.DRAFT_FILE, 'utf8'));
-    if (!title) title = draft.title || '';
-    if (!description) description = draft.description || '';
-    if (Array.isArray(draft.changeLog)) changeLog = draft.changeLog.filter(Boolean);
-  }
-} catch { /* ignore */ }
-const payload = {
-  version: process.env.NEXT_VERSION,
-  title,
-  description,
-  changeLog,
-  gitSha: process.env.GIT_SHA || '',
-  gitBranch: process.env.GIT_BRANCH || '',
-  artifactKeys: {
-    frontend: process.env.FE_KEY,
-    backend: process.env.BE_KEY
-  }
-};
-fs.writeFileSync(process.env.PAYLOAD, JSON.stringify(payload));
-NODE
-
-if [[ -n "${HP_RELEASE_ADMIN_TOKEN:-}" ]]; then
-  echo "[publish] registering release via API…"
-  curl -sfS -X POST "${API_BASE}/saas/platform/releases/publish" \
-    -H "Authorization: Bearer ${HP_RELEASE_ADMIN_TOKEN}" \
-    -H "Content-Type: application/json" \
-    --data-binary @"$PAYLOAD"
-  echo
+# Registration mints its own five-minute admin session and deletes it again, because
+# /saas/platform/releases/publish only accepts a real session. The old HP_RELEASE_ADMIN_TOKEN
+# held a pasted 90-day session that broke the moment it lapsed; nothing needs refreshing now.
+echo "[publish] registering release via API…"
+if node "${BACKEND_DIR}/scripts/register-platform-release.cjs" \
+  --version "$NEXT_VERSION" \
+  --draft "$DRAFT_FILE" \
+  --api-base "$API_BASE" \
+  --git-sha "$GIT_SHA" \
+  --git-branch "$GIT_BRANCH" \
+  --frontend-key "$FE_KEY" \
+  --backend-key "$BE_KEY" \
+  --title "$TITLE" \
+  --description "$DESCRIPTION"; then
   echo "[publish] done — v${NEXT_VERSION} published and registered (recommended for SaaS)."
 else
-  echo "[publish] artifacts uploaded for v${NEXT_VERSION}."
-  echo "[publish] Set HP_RELEASE_ADMIN_TOKEN in .env to auto-register, or open:"
-  echo "          ${API_BASE}/horizonpipe-cpanel/releases.html → Register release"
+  echo "[publish] artifacts uploaded for v${NEXT_VERSION}, but registration failed." >&2
+  echo "[publish] Register by hand at: ${API_BASE}/horizonpipe-cpanel/releases.html → Register release" >&2
+  exit 1
 fi
 
 if command -v git >/dev/null 2>&1; then

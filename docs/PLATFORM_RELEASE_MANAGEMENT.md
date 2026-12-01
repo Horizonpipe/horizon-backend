@@ -39,10 +39,16 @@ platform/
 
 ```env
 HP_DEPLOYMENT_MODE=non-saas
-# optional — auto-register after publish script uploads artifacts
-HP_RELEASE_ADMIN_TOKEN=<your admin session token>
 HP_REPO_ROOT=/opt/horizon
+# optional — register the release as a specific admin (defaults to the first admin account)
+# HP_RELEASE_ADMIN_USER=Mike Strickland
 ```
+
+`HP_RELEASE_ADMIN_TOKEN` is **no longer used** and can be deleted. It held a pasted 90-day
+admin session, so publishing broke with a 401 every time that session lapsed. The publish
+script now mints a five-minute session of its own and deletes it again, which needs no
+upkeep. Nothing about the endpoint's own authentication changed — it still requires a real
+admin session.
 
 ### SaaS platform host (dedicated OVH instance)
 
@@ -74,7 +80,10 @@ This:
 
 1. Packages frontend + backend tarballs
 2. Uploads to `platform/releases/{version}/artifacts/` on Wasabi
-3. Registers the version (if `HP_RELEASE_ADMIN_TOKEN` is set) or prompts you to register in cPanel
+3. Registers the version, authenticating as an admin for the few seconds that takes
+
+If step 3 fails the script exits non-zero and tells you to register by hand in cPanel — the
+artifacts are already uploaded at that point, so registering is all that is left to do.
 
 The **Description of changes** field is auto-filled from recent git commits in plain English. Edit it in cPanel before registering if you want clearer notes for future-you.
 

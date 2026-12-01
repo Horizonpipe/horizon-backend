@@ -12,7 +12,8 @@
     "test:portal-hidden-tree-paths": "node scripts/portal-hidden-tree-paths.test.mjs",
     "test:platform-release-peers": "node scripts/platform-release-peers.test.mjs",
     "test:user-access-grants": "node scripts/user-access-grants.test.mjs",
-    "test:project-sync-paths": "node scripts/project-sync-paths.test.mjs"
+    "test:project-sync-paths": "node scripts/project-sync-paths.test.mjs",
+    "test:platform-release-register": "node scripts/platform-release-register.test.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.758.0",
