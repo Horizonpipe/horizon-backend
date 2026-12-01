@@ -62,6 +62,10 @@ const {
   filterHiddenPortalTreeForTenantClient
 } = require('./lib/portal-hidden-tree-paths');
 const {
+  isDailyReportProblemsRelPath,
+  omitDailyReportProblemsTree
+} = require('./lib/daily-report-problem-videos');
+const {
   isPortalHlsSidecarRelPath,
   schedulePortalVideoHls,
   getPortalVideoHlsStatus,
@@ -525,6 +529,42 @@ async function ensurePortalObjectUploadedBySchema(pool) {
     });
   }
   return portalObjectUploadedBySchemaReady;
+}
+
+let portalObjectActivitySchemaReady = null;
+
+/**
+ * Last edit and last view per object — the other two facts on the PipeShare file info badge.
+ * One row per object holds the most recent editor and the most recent viewer.
+ */
+async function ensurePortalObjectActivitySchema(pool) {
+  if (!portalObjectActivitySchemaReady) {
+    portalObjectActivitySchemaReady = (async () => {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS portal_object_activity (
+          object_key TEXT PRIMARY KEY,
+          client_id TEXT NOT NULL,
+          job_id TEXT NOT NULL,
+          edited_username TEXT NOT NULL DEFAULT '',
+          edited_display_name TEXT NOT NULL DEFAULT '',
+          edited_user_id TEXT NOT NULL DEFAULT '',
+          edited_action TEXT NOT NULL DEFAULT '',
+          edited_at TIMESTAMPTZ,
+          viewed_username TEXT NOT NULL DEFAULT '',
+          viewed_display_name TEXT NOT NULL DEFAULT '',
+          viewed_user_id TEXT NOT NULL DEFAULT '',
+          viewed_at TIMESTAMPTZ
+        )
+      `);
+      await pool.query(
+        `CREATE INDEX IF NOT EXISTS idx_portal_object_activity_scope ON portal_object_activity (client_id, job_id)`
+      );
+    })().catch((e) => {
+      portalObjectActivitySchemaReady = null;
+      throw e;
+    });
+  }
+  return portalObjectActivitySchemaReady;
 }
 
 function resumableChunkSize(raw) {
@@ -2555,11 +2595,12 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
     };
   }
 
+  /** @returns {Promise<boolean>} true when this upload replaced an object that was already tracked. */
   async function upsertPortalObjectUploadedBy(key, clientId, jobId, user) {
     const meta = uploadedByFromRequestUser(user);
-    if (!meta.username && !meta.displayName && !meta.userId) return;
+    if (!meta.username && !meta.displayName && !meta.userId) return false;
     await ensurePortalObjectUploadedBySchema(uploadMetaPool);
-    await uploadMetaPool.query(
+    const r = await uploadMetaPool.query(
       `INSERT INTO portal_object_uploaded_by
          (object_key, client_id, job_id, username, display_name, user_id, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, NOW())
@@ -2569,7 +2610,8 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
          user_id = EXCLUDED.user_id,
          client_id = EXCLUDED.client_id,
          job_id = EXCLUDED.job_id,
-         updated_at = NOW()`,
+         updated_at = NOW()
+       RETURNING (xmax = 0) AS inserted`,
       [
         String(key),
         String(clientId),
@@ -2579,6 +2621,159 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
         meta.userId
       ]
     );
+    // Postgres sets xmax on the conflicting row, so a false here means the key was already tracked.
+    return r.rows?.[0]?.inserted === false;
+  }
+
+  /**
+   * Stamp the uploader and, when the upload lands on a key that was already tracked,
+   * also stamp "last edited" so the badge says who replaced the file.
+   */
+  async function stampPortalUpload(key, clientId, jobId, user) {
+    const replaced = await upsertPortalObjectUploadedBy(key, clientId, jobId, user);
+    if (replaced) await recordPortalObjectEdit(key, clientId, jobId, user, 'replaced');
+  }
+
+  async function recordPortalObjectEdit(key, clientId, jobId, user, action) {
+    const meta = uploadedByFromRequestUser(user);
+    if (!meta.username && !meta.displayName && !meta.userId) return;
+    await ensurePortalObjectActivitySchema(uploadMetaPool);
+    await uploadMetaPool.query(
+      `INSERT INTO portal_object_activity
+         (object_key, client_id, job_id, edited_username, edited_display_name, edited_user_id, edited_action, edited_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+       ON CONFLICT (object_key) DO UPDATE SET
+         client_id = EXCLUDED.client_id,
+         job_id = EXCLUDED.job_id,
+         edited_username = EXCLUDED.edited_username,
+         edited_display_name = EXCLUDED.edited_display_name,
+         edited_user_id = EXCLUDED.edited_user_id,
+         edited_action = EXCLUDED.edited_action,
+         edited_at = NOW()`,
+      [
+        String(key),
+        String(clientId),
+        String(jobId),
+        meta.username,
+        meta.displayName,
+        meta.userId,
+        String(action || '').slice(0, 40)
+      ]
+    );
+  }
+
+  /**
+   * Scrubbing a video re-presigns the same key many times a minute. Without this window the
+   * view table would take a write per seek, so only the first open inside it reaches Postgres.
+   */
+  const PORTAL_VIEW_STAMP_TTL_MS = 5 * 60 * 1000;
+  const PORTAL_VIEW_STAMP_MAX = 4000;
+  const portalViewStampCache = new Map();
+
+  function portalViewStampSeen(stampKey) {
+    const now = Date.now();
+    const seen = portalViewStampCache.get(stampKey);
+    if (seen && now - seen < PORTAL_VIEW_STAMP_TTL_MS) return true;
+    if (portalViewStampCache.size >= PORTAL_VIEW_STAMP_MAX) {
+      for (const [k, at] of portalViewStampCache) {
+        if (now - at >= PORTAL_VIEW_STAMP_TTL_MS) portalViewStampCache.delete(k);
+      }
+      if (portalViewStampCache.size >= PORTAL_VIEW_STAMP_MAX) portalViewStampCache.clear();
+    }
+    portalViewStampCache.set(stampKey, now);
+    return false;
+  }
+
+  /** Call only where a signed-in user actually opens the object (preview, playback, download). */
+  async function recordPortalObjectView(key, clientId, jobId, user) {
+    const meta = uploadedByFromRequestUser(user);
+    if (!meta.username && !meta.displayName && !meta.userId) return;
+    const objectKey = String(key || '');
+    if (!objectKey) return;
+    if (portalViewStampSeen(`${meta.userId || meta.username || meta.displayName}|${objectKey}`)) return;
+    await ensurePortalObjectActivitySchema(uploadMetaPool);
+    await uploadMetaPool.query(
+      `INSERT INTO portal_object_activity
+         (object_key, client_id, job_id, viewed_username, viewed_display_name, viewed_user_id, viewed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, NOW())
+       ON CONFLICT (object_key) DO UPDATE SET
+         client_id = EXCLUDED.client_id,
+         job_id = EXCLUDED.job_id,
+         viewed_username = EXCLUDED.viewed_username,
+         viewed_display_name = EXCLUDED.viewed_display_name,
+         viewed_user_id = EXCLUDED.viewed_user_id,
+         viewed_at = NOW()`,
+      [String(objectKey), String(clientId), String(jobId), meta.username, meta.displayName, meta.userId]
+    );
+  }
+
+  /** Fire-and-forget view stamp: opening a file must never fail because the audit write did. */
+  function notePortalObjectView(key, clientId, jobId, user) {
+    void recordPortalObjectView(key, clientId, jobId, user).catch((e) => {
+      console.warn('[portal-files] recordPortalObjectView:', e?.message || e);
+    });
+  }
+
+  /**
+   * Keep the badge facts with the file when it is renamed or moved. Without this the row stays
+   * on the old key and the explorer shows a blank uploader for a file that was only renamed.
+   */
+  async function carryPortalObjectMeta(oldKey, newKey, clientId, jobId, { keepSource = false } = {}) {
+    const from = String(oldKey || '');
+    const to = String(newKey || '');
+    if (!from || !to || from === to) return;
+    await ensurePortalObjectUploadedBySchema(uploadMetaPool);
+    await ensurePortalObjectActivitySchema(uploadMetaPool);
+    await uploadMetaPool.query(
+      `INSERT INTO portal_object_uploaded_by
+         (object_key, client_id, job_id, username, display_name, user_id, updated_at)
+       SELECT $2, $3, $4, username, display_name, user_id, updated_at
+         FROM portal_object_uploaded_by WHERE object_key = $1
+       ON CONFLICT (object_key) DO UPDATE SET
+         client_id = EXCLUDED.client_id,
+         job_id = EXCLUDED.job_id,
+         username = EXCLUDED.username,
+         display_name = EXCLUDED.display_name,
+         user_id = EXCLUDED.user_id,
+         updated_at = EXCLUDED.updated_at`,
+      [from, to, String(clientId), String(jobId)]
+    );
+    await uploadMetaPool.query(
+      `INSERT INTO portal_object_activity
+         (object_key, client_id, job_id,
+          edited_username, edited_display_name, edited_user_id, edited_action, edited_at,
+          viewed_username, viewed_display_name, viewed_user_id, viewed_at)
+       SELECT $2, $3, $4,
+              edited_username, edited_display_name, edited_user_id, edited_action, edited_at,
+              viewed_username, viewed_display_name, viewed_user_id, viewed_at
+         FROM portal_object_activity WHERE object_key = $1
+       ON CONFLICT (object_key) DO UPDATE SET
+         client_id = EXCLUDED.client_id,
+         job_id = EXCLUDED.job_id,
+         edited_username = EXCLUDED.edited_username,
+         edited_display_name = EXCLUDED.edited_display_name,
+         edited_user_id = EXCLUDED.edited_user_id,
+         edited_action = EXCLUDED.edited_action,
+         edited_at = EXCLUDED.edited_at,
+         viewed_username = EXCLUDED.viewed_username,
+         viewed_display_name = EXCLUDED.viewed_display_name,
+         viewed_user_id = EXCLUDED.viewed_user_id,
+         viewed_at = EXCLUDED.viewed_at`,
+      [from, to, String(clientId), String(jobId)]
+    );
+    if (keepSource) return;
+    await uploadMetaPool.query(`DELETE FROM portal_object_uploaded_by WHERE object_key = $1`, [from]);
+    await uploadMetaPool.query(`DELETE FROM portal_object_activity WHERE object_key = $1`, [from]);
+  }
+
+  /** Fire-and-forget edit stamp for file operations (rename / move / copy). */
+  function notePortalObjectEdit(oldKey, newKey, clientId, jobId, user, action, { keepSource = false } = {}) {
+    void (async () => {
+      await carryPortalObjectMeta(oldKey, newKey, clientId, jobId, { keepSource });
+      await recordPortalObjectEdit(newKey, clientId, jobId, user, action);
+    })().catch((e) => {
+      console.warn(`[portal-files] notePortalObjectEdit (${action}):`, e?.message || e);
+    });
   }
 
   /**
@@ -2650,22 +2845,39 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
     }
   }
 
-  /** Attach uploadedBy metadata onto tree file nodes for PipeShare filter. */
-  async function mergeUploadedByIntoTree(clientId, jobId, tree) {
+  /**
+   * Attach the file info badge facts onto tree file nodes: who uploaded it and when, who last
+   * edited it and when, who last viewed it and when. Both tables are keyed by object_key, so one
+   * joined query per tree request covers every file — the explorer never asks per file.
+   */
+  async function mergeFileAuditIntoTree(clientId, jobId, tree) {
     const files = tree && Array.isArray(tree.files) ? tree.files : [];
     if (!files.length) return;
     const keys = files.map((f) => String(f.key || '')).filter(Boolean);
     if (!keys.length) return;
+    const iso = (value) => {
+      if (!value) return '';
+      const d = value instanceof Date ? value : new Date(String(value));
+      return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+    };
     try {
       await ensurePortalObjectUploadedBySchema(uploadMetaPool);
+      await ensurePortalObjectActivitySchema(uploadMetaPool);
       const byKey = new Map();
       const chunkSize = 1500;
       for (let i = 0; i < keys.length; i += chunkSize) {
         const slice = keys.slice(i, i + chunkSize);
         const r = await uploadMetaPool.query(
-          `SELECT object_key, username, display_name, user_id
-           FROM portal_object_uploaded_by
-           WHERE client_id = $1 AND job_id = $2 AND object_key = ANY($3::text[])`,
+          `SELECT k.object_key,
+                  u.username, u.display_name, u.user_id, u.updated_at,
+                  a.edited_username, a.edited_display_name, a.edited_action, a.edited_at,
+                  a.viewed_username, a.viewed_display_name, a.viewed_at
+           FROM unnest($3::text[]) AS k(object_key)
+           LEFT JOIN portal_object_uploaded_by u
+             ON u.object_key = k.object_key AND u.client_id = $1 AND u.job_id = $2
+           LEFT JOIN portal_object_activity a
+             ON a.object_key = k.object_key AND a.client_id = $1 AND a.job_id = $2
+           WHERE u.object_key IS NOT NULL OR a.object_key IS NOT NULL`,
           [String(clientId), String(jobId), slice]
         );
         for (const row of r.rows || []) {
@@ -2674,7 +2886,15 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
           byKey.set(k, {
             username: String(row.username || '').trim(),
             displayName: String(row.display_name || '').trim(),
-            userId: String(row.user_id || '').trim()
+            userId: String(row.user_id || '').trim(),
+            uploadedAt: iso(row.updated_at),
+            editedBy: String(row.edited_display_name || row.edited_username || '').trim(),
+            editedUsername: String(row.edited_username || '').trim(),
+            editedAction: String(row.edited_action || '').trim(),
+            editedAt: iso(row.edited_at),
+            viewedBy: String(row.viewed_display_name || row.viewed_username || '').trim(),
+            viewedUsername: String(row.viewed_username || '').trim(),
+            viewedAt: iso(row.viewed_at)
           });
         }
       }
@@ -2687,9 +2907,21 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
         if (meta.username) f.uploadedByUsername = meta.username;
         if (meta.displayName) f.uploadedByDisplayName = meta.displayName;
         if (meta.userId) f.uploadedByUserId = meta.userId;
+        if (meta.uploadedAt) f.uploadedAt = meta.uploadedAt;
+        if (meta.editedAt) {
+          f.lastEditedAt = meta.editedAt;
+          if (meta.editedBy) f.lastEditedBy = meta.editedBy;
+          if (meta.editedUsername) f.lastEditedByUsername = meta.editedUsername;
+          if (meta.editedAction) f.lastEditedAction = meta.editedAction;
+        }
+        if (meta.viewedAt) {
+          f.lastViewedAt = meta.viewedAt;
+          if (meta.viewedBy) f.lastViewedBy = meta.viewedBy;
+          if (meta.viewedUsername) f.lastViewedByUsername = meta.viewedUsername;
+        }
       }
     } catch (e) {
-      console.warn('[portal-files] mergeUploadedByIntoTree:', e?.message || e);
+      console.warn('[portal-files] mergeFileAuditIntoTree:', e?.message || e);
     }
   }
 
@@ -2922,6 +3154,7 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
         const rel = obj.Key.slice(prefix.length);
         if (!rel || isFolderMarkerKey(rel)) continue;
         if (isTenantPortalClientId(clientId) && !permEditorList && isHiddenPortalTreeRelPath(rel)) continue;
+        if (!userIsPortalAdmin(req.user) && isDailyReportProblemsRelPath(rel)) continue;
         if (userGrants) {
           const best = bestPathGrantForRelPath(userGrants, rel);
           if (!best || normalizeGrantAccessMode(best.access_mode) === 'off') continue;
@@ -3117,9 +3350,12 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
       if (!skipHashMerge) {
         await mergeCompletedUploadSha256IntoTree(clientId, jobId, tree);
       }
-      await mergeUploadedByIntoTree(clientId, jobId, tree);
+      await mergeFileAuditIntoTree(clientId, jobId, tree);
       if (!permEditorTree) {
         tree = filterHiddenPortalTreeForTenantClient(tree, clientId);
+      }
+      if (!userIsPortalAdmin(req.user)) {
+        tree = omitDailyReportProblemsTree(tree);
       }
       res.set('Cache-Control', 'private, max-age=20, stale-while-revalidate=40');
       res.set('Server-Timing', `list;dur=${listMs}`);
@@ -3356,6 +3592,10 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
           return res.status(400).json({ error: m });
         }
         if (!pathRel) continue;
+        if (!userIsPortalAdmin(req.user) && isDailyReportProblemsRelPath(pathRel)) {
+          work.push({ pathRel, key: '', expected: NaN, hiddenProblem: true });
+          continue;
+        }
         if (!pathGate.check(pathRel)) {
           return res.status(403).json({ error: 'Forbidden' });
         }
@@ -3380,6 +3620,13 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
       };
 
       const headOne = async (w) => {
+        if (w.hiddenProblem) {
+          return {
+            kind: 'missing',
+            pathRel: w.pathRel,
+            expectedSize: Number.isFinite(w.expected) ? w.expected : null
+          };
+        }
         const finish = (meta) => {
           if (Number.isFinite(w.expected) && w.expected >= 0 && meta.cl !== w.expected) {
             return {
@@ -3946,6 +4193,7 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
       const full = buildTreeFromKeys(prefix, keys);
       let filtered = filterTreeForSharePayload(full, payload);
       filtered = filterHiddenPortalTreeForTenantClient(filtered, String(row.client_id));
+      filtered = omitDailyReportProblemsTree(filtered);
       await mergeCompletedUploadSha256IntoTree(String(row.client_id), String(row.job_id), filtered);
       return res.json({
         ...filtered,
@@ -4141,6 +4389,7 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
         );
         await portalS3().send(new DeleteObjectCommand({ Bucket: portalBucket(), Key: oldKey }));
         await remapPortalPathGrantPrefixes(aclPool, clientId, jobId, oldRel, newRel);
+        notePortalObjectEdit(oldKey, newKey, clientId, jobId, req.user, 'renamed');
         return res.json({ id: keyToId(newKey), key: newKey, path: newRel, name: sanitized });
       }
 
@@ -4338,6 +4587,15 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
             await remapPortalPathGrantPrefixes(aclPool, clientId, jobId, oldRel, newRel);
           }
         }
+        notePortalObjectEdit(
+          oldKey,
+          newKey,
+          targetClientId,
+          targetJobId,
+          req.user,
+          copyOnly ? 'copied' : 'moved',
+          { keepSource: copyOnly }
+        );
         return res.json({
           id: keyToId(newKey),
           key: newKey,
@@ -4532,6 +4790,8 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
     const pref = jobPrefix(String(clientId), String(jobId), storageRoot(req));
     if (!k.startsWith(pref)) return false;
     const rel = k.slice(pref.length);
+    // Crew can store a problem clip here. The folder stays out of non-admin listings.
+    if (isDailyReportProblemsRelPath(rel)) return true;
     return assertPortalPathRel(aclPool, req.user, clientId, jobId, rel, 'full');
   }
 
@@ -4607,7 +4867,7 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
       const rel = built.key.slice(pref.length);
       // Do not hold the presign response on metadata upsert — under 20 Desktop workers this
       // stampeded Postgres and prolonged worker time while nginx saw premature upstream closes.
-      void upsertPortalObjectUploadedBy(built.key, clientId, jobId, req.user).catch((metaErr) => {
+      void stampPortalUpload(built.key, clientId, jobId, req.user).catch((metaErr) => {
         console.warn('[portal-files] upload/presign uploadedBy:', metaErr?.message || metaErr);
       });
       return res.json({
@@ -4670,7 +4930,7 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
       if (!uploadId) return res.status(500).json({ error: 'Failed to start multipart upload' });
       const pref = jobPrefix(String(clientId), String(jobId), storageRoot(req));
       const rel = built.key.slice(pref.length);
-      void upsertPortalObjectUploadedBy(built.key, clientId, jobId, req.user).catch((metaErr) => {
+      void stampPortalUpload(built.key, clientId, jobId, req.user).catch((metaErr) => {
         console.warn('[portal-files] multipart/init uploadedBy:', metaErr?.message || metaErr);
       });
       return res.json({
@@ -5144,6 +5404,9 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
         return res.status(403).json({ error: 'Forbidden for this path' });
       }
       await s3UploadFromTempPath(portalS3(), portalBucket(), Key, f.path, f.mimetype || 'application/octet-stream');
+      void stampPortalUpload(Key, clientId, jobId, req.user).catch((metaErr) => {
+        console.warn('[portal-files] upload uploadedBy:', metaErr?.message || metaErr);
+      });
       return res.status(201).json({
         id: keyToId(Key),
         key: Key,
@@ -5245,6 +5508,9 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
           return;
         }
         await s3UploadFromTempPath(portalS3(), portalBucket(), Key, f.path, f.mimetype || 'application/octet-stream');
+        void stampPortalUpload(Key, clientId, jobId, req.user).catch((metaErr) => {
+          console.warn('[portal-files] upload/batch uploadedBy:', metaErr?.message || metaErr);
+        });
         okSlot[idx] = {
           id: keyToId(Key),
           key: Key,
@@ -5938,9 +6204,6 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
    * @returns {Promise<{ ok: true, Key: string } | { ok: false, status: number, body: Record<string, unknown> }>}
    */
   async function portalAuthDownloadKey(req, fileId) {
-    if (!userCanPortalCapability(req.user, 'download')) {
-      return { ok: false, status: 403, body: { error: 'Portal download is not enabled for this account' } };
-    }
     const Key = idToKey(fileId);
     if (!isPortalClientsObjectKey(Key)) {
       return { ok: false, status: 400, body: { error: 'Invalid id' } };
@@ -5960,12 +6223,20 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
     }
     const prefDl = jobPrefix(parsed.clientId, parsed.jobId, jobRoot);
     const relPathDl = Key.slice(prefDl.length);
+    const problemClip = isDailyReportProblemsRelPath(relPathDl);
+    if (!problemClip && !userCanPortalCapability(req.user, 'download')) {
+      return { ok: false, status: 403, body: { error: 'Portal download is not enabled for this account' } };
+    }
     let pathOk = false;
     const now = Date.now();
     const authK = portalDlAuthCacheKey(req.user, fileId);
     const authHit = portalDlAuthCache.get(authK);
     if (authHit && authHit.exp > now) {
       pathOk = authHit.allowed;
+    } else if (problemClip) {
+      pathOk =
+        userIsPortalAdmin(req.user) ||
+        (await assertPortalJobAccess(aclPool, req.user, parsed.clientId, parsed.jobId));
     } else {
       pathOk = await assertPortalPathRel(aclPool, req.user, parsed.clientId, parsed.jobId, relPathDl, 'download');
       // Customer package → Employee DB3: path grants on the file job fail; binding is the grant.
@@ -5978,6 +6249,8 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
           relPathDl
         );
       }
+    }
+    if (!authHit || authHit.exp <= now) {
       // Cache the FINAL decision (including binding fallback) so deny is not sticky across retries.
       portalDlAuthCache.set(authK, {
         allowed: pathOk,
@@ -5988,7 +6261,7 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
     if (!pathOk) {
       return { ok: false, status: 403, body: { error: 'Forbidden' } };
     }
-    return { ok: true, Key };
+    return { ok: true, Key, clientId: parsed.clientId, jobId: parsed.jobId };
   }
 
   async function handlePortalFileDownload(req, res) {
@@ -5996,6 +6269,7 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
       if (!portalProxyDownloadAllowedOrJson(res)) return;
       const auth = await portalAuthDownloadKey(req, req.params.id);
       if (!auth.ok) return res.status(auth.status).json(auth.body);
+      notePortalObjectView(auth.Key, auth.clientId, auth.jobId, req.user);
       return await sendPortalS3ObjectWithRanges(req, res, auth.Key, 'portal');
     } catch (e) {
       const name = e && typeof e === 'object' && 'name' in e ? e.name : '';
@@ -6037,6 +6311,7 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
       }
       const auth = await portalAuthDownloadKey(req, req.params.id);
       if (!auth.ok) return res.status(auth.status).json(auth.body);
+      notePortalObjectView(auth.Key, auth.clientId, auth.jobId, req.user);
       // Skip HeadObject — auth already validated the key; browser 404s if missing.
       // Saves one Wasabi RTT on every video open / scrub-presign refresh.
       const url = await presignPortalGetUrl(portalS3(), portalBucket(), auth.Key, PORTAL_PRESIGN_TTL_SECONDS);
@@ -6256,6 +6531,7 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
             continue;
           }
           const url = await presignPortalGetUrl(portalS3(), portalBucket(), auth.Key, PORTAL_PRESIGN_TTL_SECONDS);
+          notePortalObjectView(auth.Key, auth.clientId, auth.jobId, req.user);
           items.push({ id: fileId, url, expiresIn: PORTAL_PRESIGN_TTL_SECONDS });
         } catch (e) {
           failures.push({
@@ -6562,6 +6838,7 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
       const full = buildTreeFromKeys(prefix, keys);
       let filtered = filterTreeForSharePayload(full, payload);
       filtered = filterHiddenPortalTreeForTenantClient(filtered, String(row.client_id));
+      filtered = omitDailyReportProblemsTree(filtered);
       await mergeCompletedUploadSha256IntoTree(String(row.client_id), String(row.job_id), filtered);
       return res.json({
         ...filtered,
@@ -6625,4 +6902,10 @@ function registerPortalFilesRoutes(app, { pool: poolOption, query, requireAuth, 
   );
 }
 
-module.exports = { registerPortalFilesRoutes };
+module.exports = {
+  registerPortalFilesRoutes,
+  relPathMatchesGrant,
+  bestPathGrantForRelPath,
+  normalizeGrantAccessMode,
+  grantModeAllows
+};
